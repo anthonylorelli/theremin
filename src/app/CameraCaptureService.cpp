@@ -54,6 +54,9 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
     }
     m_callback = std::move(callback);
 
+    bool failed = false;
+    winrt::hstring failureMsg;
+
     try {
         MediaCapture capture;
         MediaCaptureInitializationSettings settings;
@@ -97,8 +100,9 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
                 continue;
             }
             const auto rate = fmt.FrameRate();
-            const double fps = (rate.Denominator > 0)
-                ? static_cast<double>(rate.Numerator) / static_cast<double>(rate.Denominator)
+            const uint32_t denom = rate.Denominator();
+            const double fps = (denom > 0)
+                ? static_cast<double>(rate.Numerator()) / static_cast<double>(denom)
                 : 0.0;
             if (fps < 15.0) {
                 continue;
@@ -130,25 +134,26 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
 
         const auto status = co_await m_frameReader.StartAsync();
         if (status != MediaFrameReaderStartStatus::Success) {
-            co_await StopAsync();
-            std::lock_guard<std::mutex> lock(m_errorMutex);
-            m_lastError = L"Unable to start webcam stream (another app may be using the camera, or Windows camera privacy is disabled).";
-            co_return false;
+            failed = true;
+            failureMsg = L"Unable to start webcam stream (another app may be using the camera, or Windows camera privacy is disabled).";
+        } else {
+            m_running.store(true, std::memory_order_release);
+            co_return true;
         }
-
-        m_running.store(true, std::memory_order_release);
-        co_return true;
     } catch (winrt::hresult_error const& ex) {
-        co_await StopAsync();
-        std::lock_guard<std::mutex> lock(m_errorMutex);
-        m_lastError = L"Webcam initialization failed: " + ex.message();
-        co_return false;
+        failed = true;
+        failureMsg = L"Webcam initialization failed: " + ex.message();
     } catch (...) {
+        failed = true;
+        failureMsg = L"Unexpected error while opening webcam.";
+    }
+
+    if (failed) {
         co_await StopAsync();
         std::lock_guard<std::mutex> lock(m_errorMutex);
-        m_lastError = L"Unexpected error while opening webcam.";
-        co_return false;
+        m_lastError = failureMsg;
     }
+    co_return false;
 }
 
 IAsyncAction CameraCaptureService::StopAsync() {

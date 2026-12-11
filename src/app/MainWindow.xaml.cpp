@@ -22,7 +22,6 @@ namespace winrt::Theremin::implementation
     using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
     using namespace winrt::Microsoft::UI::Xaml::Shapes;
     using namespace winrt::Windows::Foundation;
-    using namespace winrt::Windows::System;
     using namespace winrt::Windows::UI;
     using namespace theremin::core;
 
@@ -146,7 +145,7 @@ namespace winrt::Theremin::implementation
 
     void MainWindow::RootGrid_KeyDown(IInspectable const&, KeyRoutedEventArgs const& e)
     {
-        if (e.Key() == VirtualKey::M)
+        if (e.Key() == winrt::Windows::System::VirtualKey::M)
         {
             const bool nextMuted = !m_synth->IsMuted();
             ApplyMuteState(nextMuted);
