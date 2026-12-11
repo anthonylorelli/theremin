@@ -1,0 +1,579 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Theremin.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Title="Theremin Studio — WinUI 3 Hand-Tracking Synthesizer">
+
+    <Grid
+        x:Name="RootGrid"
+        RequestedTheme="Dark"
+        Background="{StaticResource StudioCanvasBg}"
+        Loaded="RootGrid_Loaded"
+        KeyDown="RootGrid_KeyDown">
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Telemetry Bar -->
+        <Border
+            Grid.Row="0"
+            Background="{StaticResource StudioPanelBg}"
+            BorderBrush="{StaticResource StudioCardBorder}"
+            BorderThickness="0,0,0,1"
+            Padding="18,10">
+            <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Brand & Mute Toggle -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock
+                            Text="THEREMIN STUDIO"
+                            FontSize="16"
+                            FontWeight="Bold"
+                            CharacterSpacing="80"
+                            Foreground="#F8FAFC" />
+                        <TextBlock
+                            Text="WinUI 3 • C++/WinRT • WASAPI • ONNX DirectML"
+                            FontSize="11"
+                            Foreground="{StaticResource MutedTextBrush}" />
+                    </StackPanel>
+
+                    <ToggleButton
+                        x:Name="MuteToggleButton"
+                        Click="MuteToggleButton_Click"
+                        Padding="14,7"
+                        CornerRadius="6"
+                        ToolTipService.ToolTip="Mute or unmute audio output (shortcut: M)">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Ellipse x:Name="AudioLedDot" Width="8" Height="8" Fill="#22C55E" VerticalAlignment="Center" />
+                            <TextBlock x:Name="MuteButtonLabel" Text="Audio Live" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </ToggleButton>
+                </StackPanel>
+
+                <!-- Live Pitch, Note & Tuning Readout -->
+                <Border
+                    Grid.Column="1"
+                    Background="{StaticResource StudioCardBg}"
+                    BorderBrush="{StaticResource StudioCardBorder}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="14,6"
+                    HorizontalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="20" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <TextBlock
+                                x:Name="NoteNameText"
+                                Text="--"
+                                FontSize="28"
+                                FontWeight="Bold"
+                                Width="58"
+                                TextAlignment="Center"
+                                Foreground="{StaticResource PitchAccentBrush}" />
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock
+                                    x:Name="FrequencyText"
+                                    Text="440.0 Hz"
+                                    FontSize="14"
+                                    FontWeight="SemiBold"
+                                    Width="86"
+                                    Foreground="#F1F5F9" />
+                                <TextBlock
+                                    x:Name="CentsText"
+                                    Text="0 ¢"
+                                    FontSize="11"
+                                    Foreground="{StaticResource MutedTextBrush}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Visual Cents Tuning Bar -->
+                        <StackPanel VerticalAlignment="Center" Spacing="3" Width="130">
+                            <TextBlock Text="TUNING" FontSize="9" CharacterSpacing="60" Foreground="{StaticResource MutedTextBrush}" HorizontalAlignment="Center" />
+                            <Grid Height="10">
+                                <Border Background="#0B1220" CornerRadius="5" />
+                                <Border Width="2" Height="10" Background="#475569" HorizontalAlignment="Center" />
+                                <Canvas x:Name="TuningCanvas" Width="130" Height="10">
+                                    <Ellipse x:Name="TuningMarker" Width="10" Height="10" Fill="#F59E0B" Canvas.Left="60" Canvas.Top="0" />
+                                </Canvas>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Visual Volume Meter -->
+                        <StackPanel VerticalAlignment="Center" Spacing="3" Width="110">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBlock Text="VOLUME" FontSize="9" CharacterSpacing="60" Foreground="{StaticResource MutedTextBrush}" />
+                                <TextBlock x:Name="VolumePercentText" Text="0%" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource VolumeAccentBrush}" />
+                            </StackPanel>
+                            <Border Background="#0B1220" Height="10" CornerRadius="5">
+                                <Border
+                                    x:Name="VolumeMeterFill"
+                                    HorizontalAlignment="Left"
+                                    Width="0"
+                                    CornerRadius="5"
+                                    Background="{StaticResource VolumeAccentBrush}" />
+                            </Border>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Backend Status Pill -->
+                <Border
+                    Grid.Column="2"
+                    Background="{StaticResource StudioCardBg}"
+                    BorderBrush="{StaticResource StudioCardBorder}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,6"
+                    VerticalAlignment="Center">
+                    <StackPanel>
+                        <TextBlock
+                            x:Name="BackendBadgeText"
+                            Text="Initializing..."
+                            FontSize="12"
+                            FontWeight="SemiBold"
+                            Foreground="#E2E8F0" />
+                        <TextBlock
+                            x:Name="PerfMetricsText"
+                            Text="0.0 ms • 0 FPS"
+                            FontSize="11"
+                            Foreground="{StaticResource MutedTextBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Main Workspace: Playfield + Control Deck -->
+        <Grid Grid.Row="1" Padding="14" ColumnSpacing="14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="345" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Column: Live Webcam Playfield + Oscilloscope -->
+            <Grid Grid.Column="0" RowSpacing="12">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="118" />
+                </Grid.RowDefinitions>
+
+                <!-- Interactive Webcam + Vector HUD Stage -->
+                <Border
+                    Grid.Row="0"
+                    Background="#060910"
+                    BorderBrush="{StaticResource StudioCardBorder}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <Grid x:Name="StageContainer">
+                        <!-- Mirrored Webcam Frame -->
+                        <Image
+                            x:Name="WebcamImage"
+                            Stretch="Uniform"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+
+                        <!-- Empty / Mouse Practice Helper Watermark -->
+                        <StackPanel
+                            x:Name="PracticeHintPanel"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Spacing="8"
+                            IsHitTestVisible="False"
+                            Visibility="Visible">
+                            <TextBlock
+                                Text="THEREMIN PLAYFIELD"
+                                FontSize="22"
+                                FontWeight="SemiBold"
+                                CharacterSpacing="120"
+                                HorizontalAlignment="Center"
+                                Foreground="#334155" />
+                            <TextBlock
+                                x:Name="PracticeHintSubtext"
+                                Text="Start your webcam for hand tracking, or switch to Mouse Practice and drag across the stage"
+                                FontSize="13"
+                                HorizontalAlignment="Center"
+                                TextWrapping="Wrap"
+                                MaxWidth="460"
+                                TextAlignment="Center"
+                                Foreground="#64748B" />
+                        </StackPanel>
+
+                        <!-- Vector Overlay Canvas: Antennas, 21-pt Hand Skeletons, Reticles & Pointer Input -->
+                        <Canvas
+                            x:Name="HudCanvas"
+                            Background="Transparent"
+                            SizeChanged="HudCanvas_SizeChanged"
+                            PointerPressed="HudCanvas_PointerPressed"
+                            PointerMoved="HudCanvas_PointerMoved"
+                            PointerReleased="HudCanvas_PointerReleased"
+                            PointerExited="HudCanvas_PointerExited" />
+
+                        <!-- Corner Zone Labels -->
+                        <Border
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Top"
+                            Margin="14,12,0,0"
+                            Background="#B00F172A"
+                            BorderBrush="#4038BDF8"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Padding="10,4"
+                            IsHitTestVisible="False">
+                            <TextBlock
+                                x:Name="LeftZoneLabel"
+                                Text="LEFT HAND • VOLUME (UP / DOWN)"
+                                FontSize="11"
+                                FontWeight="SemiBold"
+                                Foreground="{StaticResource VolumeAccentBrush}" />
+                        </Border>
+
+                        <Border
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Margin="0,12,14,0"
+                            Background="#B00F172A"
+                            BorderBrush="#40F59E0B"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Padding="10,4"
+                            IsHitTestVisible="False">
+                            <TextBlock
+                                x:Name="RightZoneLabel"
+                                Text="RIGHT HAND • PITCH ANTENNA (LEFT / RIGHT)"
+                                FontSize="11"
+                                FontWeight="SemiBold"
+                                Foreground="{StaticResource PitchAccentBrush}" />
+                        </Border>
+
+                        <!-- Status Banner at Bottom of Stage -->
+                        <Border
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,0,12"
+                            Background="#C80F172A"
+                            BorderBrush="{StaticResource StudioCardBorder}"
+                            BorderThickness="1"
+                            CornerRadius="16"
+                            Padding="14,5"
+                            IsHitTestVisible="False">
+                            <TextBlock
+                                x:Name="StageStatusText"
+                                Text="Ready — raise left hand for volume and move right hand toward the pitch antenna"
+                                FontSize="12"
+                                Foreground="#CBD5E1" />
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- Live Oscilloscope Card -->
+                <Border
+                    Grid.Row="1"
+                    Background="{StaticResource StudioPanelBg}"
+                    BorderBrush="{StaticResource StudioCardBorder}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="12,8">
+                    <Grid RowSpacing="4">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0">
+                            <TextBlock
+                                Text="OSCILLOSCOPE"
+                                FontSize="10"
+                                FontWeight="Bold"
+                                CharacterSpacing="80"
+                                Foreground="{StaticResource MutedTextBrush}" />
+                            <TextBlock
+                                x:Name="SampleRateText"
+                                Text="WASAPI 48000 Hz"
+                                FontSize="10"
+                                HorizontalAlignment="Right"
+                                Foreground="{StaticResource MutedTextBrush}" />
+                        </Grid>
+
+                        <Canvas
+                            x:Name="ScopeCanvas"
+                            Grid.Row="1"
+                            Background="#070B12"
+                            SizeChanged="ScopeCanvas_SizeChanged">
+                            <Line
+                                x:Name="ScopeZeroLine"
+                                Stroke="#1E293B"
+                                StrokeThickness="1" />
+                            <Polyline
+                                x:Name="ScopePolyline"
+                                Stroke="#38BDF8"
+                                StrokeThickness="2"
+                                StrokeLineJoin="Round" />
+                        </Canvas>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Right Column: Scrollable Fluent Synthesizer & Tracking Controls -->
+            <ScrollViewer
+                Grid.Column="1"
+                VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="12" Padding="0,0,4,0">
+
+                    <!-- Card 1: Camera & Hand Tracking -->
+                    <Border
+                        Background="{StaticResource StudioPanelBg}"
+                        BorderBrush="{StaticResource StudioCardBorder}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14">
+                        <StackPanel Spacing="10">
+                            <TextBlock
+                                Text="WEBCAM &amp; HAND TRACKING"
+                                FontSize="11"
+                                FontWeight="Bold"
+                                CharacterSpacing="80"
+                                Foreground="{StaticResource VolumeAccentBrush}" />
+
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ComboBox
+                                    x:Name="CameraComboBox"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    PlaceholderText="Searching cameras..."
+                                    SelectionChanged="CameraComboBox_SelectionChanged" />
+                                <Button
+                                    x:Name="RefreshCamerasButton"
+                                    Grid.Column="1"
+                                    Content="↻"
+                                    Click="RefreshCamerasButton_Click"
+                                    ToolTipService.ToolTip="Refresh camera list" />
+                            </Grid>
+
+                            <Button
+                                x:Name="CameraToggleButton"
+                                Content="Start Webcam"
+                                HorizontalAlignment="Stretch"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Click="CameraToggleButton_Click" />
+
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Tracking Engine" FontSize="12" Foreground="#CBD5E1" />
+                                <ComboBox
+                                    x:Name="TrackingModeComboBox"
+                                    HorizontalAlignment="Stretch"
+                                    SelectedIndex="0"
+                                    SelectionChanged="TrackingModeComboBox_SelectionChanged">
+                                    <ComboBoxItem Content="Auto (ONNX DirectML → Built-in CV)" />
+                                    <ComboBoxItem Content="ONNX MediaPipe Only (21-pt)" />
+                                    <ComboBoxItem Content="Built-in CV Fallback (No Models)" />
+                                    <ComboBoxItem Content="Mouse / Touch Practice" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <ToggleSwitch
+                                x:Name="SingleHandToggle"
+                                Header="Single-Hand Mode (X=Pitch, Y=Volume)"
+                                IsOn="False"
+                                Toggled="SingleHandToggle_Toggled" />
+
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="CalibrateBgButton"
+                                    Grid.Column="0"
+                                    Content="Calibrate BG"
+                                    HorizontalAlignment="Stretch"
+                                    Click="CalibrateBgButton_Click"
+                                    ToolTipService.ToolTip="Capture empty room background for Built-in CV mode" />
+                                <Button
+                                    x:Name="ReloadModelsButton"
+                                    Grid.Column="1"
+                                    Content="Reload ONNX"
+                                    HorizontalAlignment="Stretch"
+                                    Click="ReloadModelsButton_Click"
+                                    ToolTipService.ToolTip="Reload MediaPipe ONNX models from models/ folder" />
+                            </Grid>
+
+                            <TextBlock
+                                x:Name="ModelInfoText"
+                                Text="Checking ONNX models..."
+                                FontSize="11"
+                                TextWrapping="Wrap"
+                                Foreground="{StaticResource MutedTextBrush}" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 2: Synthesizer & Effects -->
+                    <Border
+                        Background="{StaticResource StudioPanelBg}"
+                        BorderBrush="{StaticResource StudioCardBorder}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14">
+                        <StackPanel Spacing="10">
+                            <TextBlock
+                                Text="SYNTHESIZER &amp; EFFECTS"
+                                FontSize="11"
+                                FontWeight="Bold"
+                                CharacterSpacing="80"
+                                Foreground="{StaticResource PitchAccentBrush}" />
+
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Waveform Voice" FontSize="12" Foreground="#CBD5E1" />
+                                <ComboBox
+                                    x:Name="WaveformComboBox"
+                                    HorizontalAlignment="Stretch"
+                                    SelectedIndex="0"
+                                    SelectionChanged="WaveformComboBox_SelectionChanged">
+                                    <ComboBoxItem Content="Classic Theremin (Warm Heterodyne)" />
+                                    <ComboBoxItem Content="Pure Sine (Crystal)" />
+                                    <ComboBoxItem Content="Warm Triangle (Woodwind)" />
+                                    <ComboBoxItem Content="Cello Saw (Bowed String)" />
+                                    <ComboBoxItem Content="Ethereal Pad (Sci-Fi Chorus)" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Pitch Range" FontSize="12" Foreground="#CBD5E1" />
+                                <ComboBox
+                                    x:Name="RangeComboBox"
+                                    HorizontalAlignment="Stretch"
+                                    SelectedIndex="1"
+                                    SelectionChanged="RangeComboBox_SelectionChanged">
+                                    <ComboBoxItem Content="Bass (C2 – C5 • 65–523 Hz)" />
+                                    <ComboBoxItem Content="Classic (C3 – C6 • 131–1047 Hz)" />
+                                    <ComboBoxItem Content="Soprano (C4 – C7 • 262–2093 Hz)" />
+                                    <ComboBoxItem Content="Concert Wide (C2 – C6 • 4 Oct)" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <Slider
+                                x:Name="MasterVolumeSlider"
+                                Header="Master Volume"
+                                Minimum="0"
+                                Maximum="100"
+                                Value="80"
+                                ValueChanged="SynthSlider_ValueChanged" />
+
+                            <Slider
+                                x:Name="VibratoDepthSlider"
+                                Header="Auto-Vibrato Depth (cents)"
+                                Minimum="0"
+                                Maximum="60"
+                                Value="12"
+                                ValueChanged="SynthSlider_ValueChanged" />
+
+                            <Slider
+                                x:Name="VibratoRateSlider"
+                                Header="Auto-Vibrato Rate (Hz)"
+                                Minimum="2"
+                                Maximum="10"
+                                StepFrequency="0.5"
+                                Value="5.5"
+                                ValueChanged="SynthSlider_ValueChanged" />
+
+                            <Slider
+                                x:Name="ReverbSlider"
+                                Header="Stereo Reverb Mix (%)"
+                                Minimum="0"
+                                Maximum="80"
+                                Value="22"
+                                ValueChanged="SynthSlider_ValueChanged" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 3: Pitch Assist / Scale Quantizer -->
+                    <Border
+                        Background="{StaticResource StudioPanelBg}"
+                        BorderBrush="{StaticResource StudioCardBorder}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14">
+                        <StackPanel Spacing="10">
+                            <TextBlock
+                                Text="PITCH ASSIST (SCALE SNAP)"
+                                FontSize="11"
+                                FontWeight="Bold"
+                                CharacterSpacing="80"
+                                Foreground="#A78BFA" />
+
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="2*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Spacing="4">
+                                    <TextBlock Text="Scale" FontSize="12" Foreground="#CBD5E1" />
+                                    <ComboBox
+                                        x:Name="ScaleComboBox"
+                                        HorizontalAlignment="Stretch"
+                                        SelectedIndex="0"
+                                        SelectionChanged="ScaleComboBox_SelectionChanged">
+                                        <ComboBoxItem Content="Continuous (Free)" />
+                                        <ComboBoxItem Content="Chromatic" />
+                                        <ComboBoxItem Content="Major" />
+                                        <ComboBoxItem Content="Natural Minor" />
+                                        <ComboBoxItem Content="Pentatonic Major" />
+                                        <ComboBoxItem Content="Pentatonic Minor" />
+                                        <ComboBoxItem Content="Blues" />
+                                        <ComboBoxItem Content="Dorian" />
+                                        <ComboBoxItem Content="Whole Tone" />
+                                    </ComboBox>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="Root" FontSize="12" Foreground="#CBD5E1" />
+                                    <ComboBox
+                                        x:Name="RootNoteComboBox"
+                                        HorizontalAlignment="Stretch"
+                                        SelectedIndex="0"
+                                        SelectionChanged="ScaleComboBox_SelectionChanged">
+                                        <ComboBoxItem Content="C" />
+                                        <ComboBoxItem Content="C#" />
+                                        <ComboBoxItem Content="D" />
+                                        <ComboBoxItem Content="D#" />
+                                        <ComboBoxItem Content="E" />
+                                        <ComboBoxItem Content="F" />
+                                        <ComboBoxItem Content="F#" />
+                                        <ComboBoxItem Content="G" />
+                                        <ComboBoxItem Content="G#" />
+                                        <ComboBoxItem Content="A" />
+                                        <ComboBoxItem Content="A#" />
+                                        <ComboBoxItem Content="B" />
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+
+                            <Slider
+                                x:Name="PitchAssistSlider"
+                                Header="Assist Strength (%)"
+                                Minimum="0"
+                                Maximum="100"
+                                Value="0"
+                                ValueChanged="SynthSlider_ValueChanged" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>

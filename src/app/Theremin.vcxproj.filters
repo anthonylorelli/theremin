@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Core (DSP &amp; Vision)">
+      <UniqueIdentifier>{2485B8E1-62B9-4733-9D2B-40E9C9C9D511}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Windows (Audio, Camera &amp; ONNX)">
+      <UniqueIdentifier>{7A4131E8-1154-4B08-A640-77681834C2A2}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="UI (WinUI 3 XAML)">
+      <UniqueIdentifier>{C9B2A481-63AA-4CEB-A547-84B37AC16D88}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Application">
+      <UniqueIdentifier>{6E3198C0-252A-48E7-B8AC-1D5DC89A3F44}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ApplicationDefinition Include="App.xaml">
+      <Filter>Application</Filter>
+    </ApplicationDefinition>
+    <Page Include="MainWindow.xaml">
+      <Filter>UI (WinUI 3 XAML)</Filter>
+    </Page>
+    <Midl Include="Project.idl">
+      <Filter>Application</Filter>
+    </Midl>
+    <Manifest Include="app.manifest">
+      <Filter>Application</Filter>
+    </Manifest>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="pch.h">
+      <Filter>Application</Filter>
+    </ClInclude>
+    <ClInclude Include="App.xaml.h">
+      <Filter>Application</Filter>
+    </ClInclude>
+    <ClInclude Include="MainWindow.xaml.h">
+      <Filter>UI (WinUI 3 XAML)</Filter>
+    </ClInclude>
+    <ClInclude Include="WasapiAudioEngine.h">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClInclude>
+    <ClInclude Include="OnnxHandTracker.h">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClInclude>
+    <ClInclude Include="CameraCaptureService.h">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\ThereminMath.h">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\ThereminSynth.h">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\HandTrackingTypes.h">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\ImageOps.h">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\FallbackCvHandTracker.h">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="pch.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="App.xaml.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="MainWindow.xaml.cpp">
+      <Filter>UI (WinUI 3 XAML)</Filter>
+    </ClCompile>
+    <ClCompile Include="$(GeneratedFilesDir)module.g.cpp">
+      <Filter>Application</Filter>
+    </ClCompile>
+    <ClCompile Include="WasapiAudioEngine.cpp">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClCompile>
+    <ClCompile Include="OnnxHandTracker.cpp">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClCompile>
+    <ClCompile Include="CameraCaptureService.cpp">
+      <Filter>Windows (Audio, Camera &amp; ONNX)</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\ThereminSynth.cpp">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\ImageOps.cpp">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\FallbackCvHandTracker.cpp">
+      <Filter>Core (DSP &amp; Vision)</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>
