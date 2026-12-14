@@ -20,12 +20,12 @@
     <MinimumVisualStudioVersion>17.0</MinimumVisualStudioVersion>
     <AppContainerApplication>false</AppContainerApplication>
     <AppxPackage>false</AppxPackage>
-    <ApplicationType>Windows Store</ApplicationType>
-    <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
+    <ApplicationType Condition="Exists('$(VCTargetsPath)\Application Type\Windows Store\10.0\Default.props')">Windows Store</ApplicationType>
+    <ApplicationTypeRevision Condition="Exists('$(VCTargetsPath)\Application Type\Windows Store\10.0\Default.props')">10.0</ApplicationTypeRevision>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <WindowsTargetPlatformMinVersion>10.0.19041.0</WindowsTargetPlatformMinVersion>
     <UseWinUI>true</UseWinUI>
-    <RuntimeIdentifiers>win10-x64;win10-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers>win-x64;win-arm64;win10-x64;win10-arm64</RuntimeIdentifiers>
     <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <WindowsPackageType>None</WindowsPackageType>
@@ -83,6 +83,9 @@
   <PropertyGroup>
     <!-- Unpackaged C++ WinUI 3 PRI resource URI fix -->
     <AppxPriInitialPath></AppxPriInitialPath>
+    <ManagedAssembly>false</ManagedAssembly>
+    <GeneratedFilesDir>$(IntDir)Generated Files\</GeneratedFilesDir>
+    <XamlGeneratedOutputPath>$(GeneratedFilesDir)</XamlGeneratedOutputPath>
   </PropertyGroup>
 
   <ImportGroup Label="ExtensionSettings" />
@@ -97,7 +100,7 @@
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
       <WarningLevel>Level4</WarningLevel>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(GeneratedFilesDir);$(IntDir);$(ProjectDir)..\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>%(AdditionalOptions) /bigobj /utf-8</AdditionalOptions>
       <ConformanceMode>true</ConformanceMode>
     </ClCompile>
@@ -184,6 +187,83 @@
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <!-- Fallback C++ XAML build wiring when VS WindowsXaml/UWP workload targets are not installed -->
+  <PropertyGroup Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.Cpp.targets')">
+    <BeforeBuildGenerateSourcesTargets>
+      $(BeforeBuildGenerateSourcesTargets);
+      MarkupCompilePass1;
+    </BeforeBuildGenerateSourcesTargets>
+    <BuildCompileTargets>
+      $(BuildCompileTargets);
+      _CollectWinMDReferencesForXaml;
+      MarkupCompilePass2;
+      _AddXamlGFilesToClCompile;
+      CompileXamlGeneratedFiles;
+    </BuildCompileTargets>
+    <ComputeLinkInputsTargets>
+      $(ComputeLinkInputsTargets);
+      _ComputeXamlGeneratedLinkInputs;
+    </ComputeLinkInputsTargets>
+  </PropertyGroup>
+
+  <Target Name="_CollectWinMDReferencesForXaml"
+          Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.Cpp.targets')">
+    <ItemGroup>
+      <WinMDReferenceToCompile Remove="@(WinMDReferenceToCompile)" />
+      <WinMDReferenceToCompile Include="@(ReferencePath)" Condition="'%(ReferencePath.WinMDFile)' == 'true'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_AddXamlGFilesToClCompile"
+          Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.Cpp.targets')">
+    <PropertyGroup>
+      <_PchDefines>@(ClCompile->WithMetadataValue('PrecompiledHeader', 'Create')->Metadata('PreprocessorDefinitions'))</_PchDefines>
+    </PropertyGroup>
+    <ItemGroup>
+      <_XamlGCppFilesRaw Remove="@(_XamlGCppFilesRaw)" />
+      <_XamlGCppFilesRaw Include="@(_GeneratedCodeFiles);@(XamlGFiles)" Condition="'%(Extension)' == '.cpp'" />
+      <_XamlGCppFiles Remove="@(_XamlGCppFiles)" />
+      <_XamlGCppFiles Include="@(_XamlGCppFilesRaw->Distinct())" />
+      <ClCompile Remove="@(_XamlGCppFiles)" />
+      <ClCompile Include="@(_XamlGCppFiles)">
+        <CompilerIteration>XamlGenerated</CompilerIteration>
+        <PreprocessorDefinitions Condition="'$(_PchDefines)' != ''">$(_PchDefines)</PreprocessorDefinitions>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_ComputeXamlGeneratedLinkInputs"
+          Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.Cpp.targets')">
+    <ItemGroup>
+      <_XamlGeneratedObj Remove="@(_XamlGeneratedObj)" />
+      <_XamlGeneratedObj Condition="'%(ClCompile.ObjectFileName)' == '' and '%(ClCompile.ExcludedFromBuild)' != 'true' and '%(ClCompile.CompilerIteration)' == 'XamlGenerated'" Include="@(ClCompile->'%(Filename).obj')" />
+      <_XamlGeneratedObj Condition="HasTrailingSlash('%(ClCompile.ObjectFileName)') and '%(ClCompile.ExcludedFromBuild)' != 'true' and '%(ClCompile.CompilerIteration)' == 'XamlGenerated'" Include="@(ClCompile->'%(ObjectFileName)%(Filename).obj')" />
+      <_XamlGeneratedObj Condition="'%(ClCompile.ObjectFileName)' != '' and !HasTrailingSlash('%(ClCompile.ObjectFileName)') and '%(ClCompile.ExcludedFromBuild)' != 'true' and '%(ClCompile.CompilerIteration)' == 'XamlGenerated'" Include="@(ClCompile->'%(ObjectFileName)')" />
+      <Link Include="@(_XamlGeneratedObj->Distinct()->ClearMetadata())" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="AddProcessedXamlFilesToCopyLocal"
+          Condition="!Exists('$(MSBuildExtensionsPath)\Microsoft\WindowsXaml\v$(VisualStudioVersion)\Microsoft.Windows.UI.Xaml.Cpp.targets') and '$(AppxPackage)' != 'true'"
+          DependsOnTargets="ContentFilesProjectOutputGroup;Prep_ComputeProcessXamlFiles"
+          BeforeTargets="GetCopyToOutputDirectoryItems">
+    <ItemGroup>
+      <_ProcessedXamlFilesToCopyLocal Remove="@(_ProcessedXamlFilesToCopyLocal)" />
+      <_ProcessedXamlFilesToCopyLocal Include="@(GeneratedXamlSrc->'%(FullPath)')" />
+      <_ProcessedXamlFilesToCopyLocal Condition="'$(GenerateLibraryLayout)' == 'true' and '$(DisableXbfGeneration)' != 'true'" Include="@(GeneratedXamlSrc0->'%(FullPath)')" />
+    </ItemGroup>
+    <AssignTargetPath Files="@(_ProcessedXamlFilesToCopyLocal)" RootFolder="$(XamlGeneratedOutputPath)">
+      <Output TaskParameter="AssignedFiles" ItemName="_ProcessedXamlFilesToCopyLocalWithTargetPath" />
+    </AssignTargetPath>
+    <ItemGroup>
+      <_AllChildProjectItemsWithTargetPath Include="@(_ProcessedXamlFilesToCopyLocalWithTargetPath)"
+                                           Condition="'%(Extension)' != '.xbf' OR ('%(Extension)' == '.xbf' AND '$(_SupportXbfAsEmbedFileResources)' != 'true')">
+        <TargetPath Condition="'$(PriInitialPath)' != ''">$(PriInitialPath)\%(_ProcessedXamlFilesToCopyLocalWithTargetPath.TargetPath)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </_AllChildProjectItemsWithTargetPath>
+    </ItemGroup>
+  </Target>
 
   <!-- Automatically mirror any downloaded MediaPipe ONNX models next to the compiled executable -->
   <Target Name="CopyOnnxModelsToOutput" AfterTargets="Build" Condition="Exists('$(ProjectDir)..\..\models')">

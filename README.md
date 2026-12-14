@@ -39,8 +39,9 @@ A native Windows **WinUI 3 / C++/WinRT** virtual theremin driven by real-time we
 - **Windows 10 (version 2004 / build 19041) or Windows 11** (x64 or ARM64)
 - **Visual Studio 2022** (v143 toolset) or **Visual Studio 2026** (v145 toolset) with:
   - *Desktop development with C++*
-  - *Windows application development* (WinUI / Windows App SDK C++ tools)
   - *Windows 10/11 SDK*
+  - *(Optional)* *Windows application development* (for Visual Studio XAML designer/tooling; not required to build)
+- *(Optional)* Webcam with **Windows Settings → Privacy & security → Camera** access enabled for desktop apps (the app falls back to **Mouse / Touch Practice** automatically if no camera is found).
 
 ## Quick Start
 
@@ -61,10 +62,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Download-Models.ps1
 
 **Command Line (Developer PowerShell for VS):**
 ```powershell
+# x64
 msbuild Theremin.sln /t:Restore /p:Configuration=Release /p:Platform=x64
 msbuild Theremin.sln /p:Configuration=Release /p:Platform=x64 /m
-.\src\app\x64\Release\Theremin.exe
+.\x64\Release\Theremin.exe
+
+# ARM64 (Windows on Arm)
+msbuild Theremin.sln /t:Restore /p:Configuration=Release /p:Platform=ARM64
+msbuild Theremin.sln /p:Configuration=Release /p:Platform=ARM64 /m
+.\ARM64\Release\Theremin.exe
 ```
+
+> **Note:** If Visual Studio's *Windows application development* (UWP/Windows Store C++) workload is installed, MSBuild places the output in a project subfolder: `.\<Platform>\Release\Theremin\Theremin.exe`.
 
 ## Architecture
 
@@ -101,6 +110,6 @@ The platform-independent `src/core/` DSP and vision math library can be compiled
 
 ```bash
 cmake -S . -B build-core
-cmake --build build-core
-ctest --test-dir build-core --output-on-failure
+cmake --build build-core --config Release
+ctest --test-dir build-core -C Release --output-on-failure
 ```
