@@ -103,6 +103,7 @@ private:
     std::atomic<bool> m_muted{false};
 
     // Audio-thread DSP state
+    uint32_t m_configuredSampleRate = 0;
     double m_phase = 0.0;
     double m_detunedPhase = 0.0;
     double m_lfoPhase = 0.0;

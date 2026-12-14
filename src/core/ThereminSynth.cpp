@@ -49,13 +49,15 @@ ThereminSynth::ThereminSynth(uint32_t sampleRate) {
     for (auto& sample : m_scopeRing) {
         sample.store(0.0f, std::memory_order_relaxed);
     }
-    SetSampleRate(sampleRate);
+    const uint32_t clamped = (sampleRate < 8000u) ? 8000u : ((sampleRate > 192000u) ? 192000u : sampleRate);
+    m_sampleRate.store(clamped, std::memory_order_relaxed);
+    ConfigureReverbForSampleRate(clamped);
+    m_configuredSampleRate = clamped;
 }
 
 void ThereminSynth::SetSampleRate(uint32_t sampleRate) noexcept {
     const uint32_t clamped = (sampleRate < 8000u) ? 8000u : ((sampleRate > 192000u) ? 192000u : sampleRate);
     m_sampleRate.store(clamped, std::memory_order_relaxed);
-    ConfigureReverbForSampleRate(clamped);
 }
 
 void ThereminSynth::ConfigureReverbForSampleRate(uint32_t sampleRate) noexcept {
@@ -204,7 +206,12 @@ void ThereminSynth::RenderStereo(float* interleavedOut, size_t frameCount) noexc
         return;
     }
 
-    const double sr = static_cast<double>(m_sampleRate.load(std::memory_order_relaxed));
+    const uint32_t currentSr = m_sampleRate.load(std::memory_order_relaxed);
+    if (currentSr != m_configuredSampleRate) {
+        ConfigureReverbForSampleRate(currentSr);
+        m_configuredSampleRate = currentSr;
+    }
+    const double sr = static_cast<double>(currentSr);
     const double rawTargetFreq = m_targetFreqHz.load(std::memory_order_relaxed);
     const auto scale = static_cast<ScaleType>(m_scale.load(std::memory_order_relaxed));
     const int rootNote = m_rootNote.load(std::memory_order_relaxed);

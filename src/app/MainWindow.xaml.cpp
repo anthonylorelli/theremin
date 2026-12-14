@@ -61,8 +61,8 @@ namespace winrt::Theremin::implementation
     MainWindow::MainWindow()
         : m_synth(std::make_shared<ThereminSynth>(48000)),
           m_audioEngine(std::make_unique<theremin::app::WasapiAudioEngine>(m_synth)),
-          m_tracker(std::make_unique<theremin::app::OnnxHandTracker>()),
-          m_camera(std::make_unique<theremin::app::CameraCaptureService>())
+          m_tracker(std::make_shared<theremin::app::OnnxHandTracker>()),
+          m_camera(std::make_shared<theremin::app::CameraCaptureService>())
     {
         InitializeComponent();
 
@@ -81,21 +81,26 @@ namespace winrt::Theremin::implementation
         m_uiInitialized = true;
         SyncSynthFromControls();
 
-        // Load MediaPipe ONNX models if present (otherwise Built-in CV fallback stays active)
-        m_tracker->LoadModels();
-        ModelInfoText().Text(Utf8ToHString(m_tracker->GetModelStatusSummary()));
+        // Load MediaPipe ONNX models asynchronously so startup stays responsive
+        LoadModelsAsync(false);
 
         // Start low-latency WASAPI audio engine immediately
         std::wstring audioErr;
         if (m_audioEngine->Start(audioErr))
         {
+            m_lastAudioRunning = true;
+            m_lastAudioSampleRate = m_audioEngine->GetSampleRate();
             wchar_t srBuf[64]{};
-            swprintf_s(srBuf, L"WASAPI %u Hz", m_audioEngine->GetSampleRate());
+            swprintf_s(srBuf, L"WASAPI %u Hz", m_lastAudioSampleRate);
             SampleRateText().Text(srBuf);
         }
         else
         {
+            m_lastAudioRunning = false;
+            m_lastAudioSampleRate = m_audioEngine->GetSampleRate();
+            m_lastAudioError = audioErr;
             SampleRateText().Text(L"WASAPI Error");
+            AudioLedDot().Fill(m_audioDisconnectedBrush);
             StageStatusText().Text(audioErr.c_str());
         }
 
@@ -108,9 +113,14 @@ namespace winrt::Theremin::implementation
 
     MainWindow::~MainWindow()
     {
+        m_closing.store(true, std::memory_order_release);
         if (m_uiTimer != nullptr)
         {
             m_uiTimer.Stop();
+        }
+        if (m_camera)
+        {
+            m_camera->Shutdown();
         }
         if (m_audioEngine)
         {
@@ -120,20 +130,19 @@ namespace winrt::Theremin::implementation
 
     void MainWindow::OnWindowClosed(IInspectable const&, WindowEventArgs const&)
     {
-        m_closing = true;
+        m_closing.store(true, std::memory_order_release);
         if (m_uiTimer != nullptr)
         {
             m_uiTimer.Stop();
             m_uiTimer = nullptr;
         }
+        if (m_camera)
+        {
+            m_camera->Shutdown();
+        }
         if (m_audioEngine)
         {
             m_audioEngine->Stop();
-        }
-        if (m_camera && m_camera->IsRunning())
-        {
-            // Fire-and-forget stop; destructor also releases resources safely
-            m_camera->StopAsync();
         }
     }
 
@@ -254,6 +263,15 @@ namespace winrt::Theremin::implementation
         // Left / Volume hand = Cyan; Right / Pitch hand = Amber Gold
         buildHandVisuals(m_volumeHandVisuals, Color{ 235, 56, 189, 248 }, Color{ 255, 224, 242, 254 });
         buildHandVisuals(m_pitchHandVisuals,  Color{ 235, 245, 158, 11 },  Color{ 255, 254, 243, 199 });
+
+        // Pre-allocate telemetry brushes to avoid per-tick WinRT allocations
+        m_inTuneBrush = SolidColorBrush(Color{ 255, 34, 197, 94 });
+        m_outOfTuneBrush = SolidColorBrush(Color{ 255, 245, 158, 11 });
+        m_audioLiveBrush = SolidColorBrush(Color{ 255, 34, 197, 94 });
+        m_audioMutedBrush = SolidColorBrush(Color{ 255, 239, 68, 68 });
+        m_audioDisconnectedBrush = SolidColorBrush(Color{ 255, 245, 158, 11 });
+        m_tuningMarkerInTune = false;
+        TuningMarker().Fill(m_outOfTuneBrush);
     }
 
     void MainWindow::InitializeOscilloscope()
@@ -274,6 +292,11 @@ namespace winrt::Theremin::implementation
         {
             return;
         }
+
+        // Clip HudCanvas so expanding antenna field halos never bleed outside the playfield border
+        RectangleGeometry clipRect;
+        clipRect.Rect(Rect{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) });
+        HudCanvas().Clip(clipRect);
 
         const bool singleHand = SingleHandToggle().IsOn() ||
             (static_cast<TrackingModePreference>(m_trackingPreference.load()) == TrackingModePreference::MousePractice);
@@ -319,9 +342,10 @@ namespace winrt::Theremin::implementation
         m_synth->SetMuted(muted);
         MuteToggleButton().IsChecked(muted);
         MuteButtonLabel().Text(muted ? L"Muted" : L"Audio Live");
-        AudioLedDot().Fill(SolidColorBrush(muted
-            ? Color{ 255, 239, 68, 68 }
-            : Color{ 255, 34, 197, 94 }));
+        const bool audioOk = m_audioEngine && m_audioEngine->IsRunning();
+        AudioLedDot().Fill(muted
+            ? m_audioMutedBrush
+            : (audioOk ? m_audioLiveBrush : m_audioDisconnectedBrush));
     }
 
     void MainWindow::MuteToggleButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -341,25 +365,56 @@ namespace winrt::Theremin::implementation
         auto devices = co_await theremin::app::CameraCaptureService::EnumerateCamerasAsync();
 
         auto strongThis = weakThis.get();
-        if (!strongThis || strongThis->m_closing)
+        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
         {
             co_return;
         }
 
-        strongThis->m_cameraDeviceIds.clear();
-        strongThis->CameraComboBox().Items().Clear();
-
-        for (auto const& dev : devices)
+        winrt::hstring prevSelectedId;
+        const int prevIdx = strongThis->CameraComboBox().SelectedIndex();
+        if (prevIdx >= 0 && static_cast<size_t>(prevIdx) < strongThis->m_cameraDeviceIds.size())
         {
-            strongThis->m_cameraDeviceIds.push_back(dev.Id());
-            strongThis->CameraComboBox().Items().Append(winrt::box_value(dev.Name()));
+            prevSelectedId = strongThis->m_cameraDeviceIds[static_cast<size_t>(prevIdx)];
+        }
+
+        struct PopulateGuard
+        {
+            bool& flag;
+            ~PopulateGuard() { flag = false; }
+        };
+
+        strongThis->m_populatingCameras = true;
+        int restoredIndex = 0;
+        {
+            PopulateGuard guard{ strongThis->m_populatingCameras };
+            strongThis->m_cameraDeviceIds.clear();
+            strongThis->CameraComboBox().Items().Clear();
+
+            for (auto const& dev : devices)
+            {
+                if (!prevSelectedId.empty() && dev.Id() == prevSelectedId)
+                {
+                    restoredIndex = static_cast<int>(strongThis->m_cameraDeviceIds.size());
+                }
+                strongThis->m_cameraDeviceIds.push_back(dev.Id());
+                strongThis->CameraComboBox().Items().Append(winrt::box_value(dev.Name()));
+            }
+
+            if (!strongThis->m_cameraDeviceIds.empty())
+            {
+                strongThis->CameraComboBox().SelectedIndex(restoredIndex);
+                strongThis->CameraToggleButton().IsEnabled(true);
+            }
+            else
+            {
+                strongThis->CameraComboBox().PlaceholderText(L"No webcam detected — use Mouse Practice");
+                strongThis->CameraToggleButton().IsEnabled(false);
+            }
         }
 
         if (!strongThis->m_cameraDeviceIds.empty())
         {
-            strongThis->CameraComboBox().SelectedIndex(0);
-            strongThis->CameraToggleButton().IsEnabled(true);
-            // Automatically start the default webcam on first launch if not in Mouse mode
+            // Automatically start the selected webcam on initial launch if not already running or in Mouse mode
             if (!strongThis->m_camera->IsRunning() &&
                 static_cast<TrackingModePreference>(strongThis->m_trackingPreference.load()) !=
                     TrackingModePreference::MousePractice)
@@ -369,8 +424,6 @@ namespace winrt::Theremin::implementation
         }
         else
         {
-            strongThis->CameraComboBox().PlaceholderText(L"No webcam detected — use Mouse Practice");
-            strongThis->CameraToggleButton().IsEnabled(false);
             strongThis->TrackingModeComboBox().SelectedIndex(3); // Switch to Mouse Practice
             strongThis->StageStatusText().Text(
                 L"No webcam found — switched to Mouse Practice mode (click & drag on playfield)");
@@ -384,7 +437,7 @@ namespace winrt::Theremin::implementation
 
     void MainWindow::CameraComboBox_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
-        if (!m_uiInitialized) return;
+        if (!m_uiInitialized || m_populatingCameras) return;
         if (m_camera && m_camera->IsRunning())
         {
             StartSelectedCameraAsync();
@@ -412,6 +465,7 @@ namespace winrt::Theremin::implementation
     winrt::fire_and_forget MainWindow::StartSelectedCameraAsync()
     {
         auto weakThis = get_weak();
+        auto camera = m_camera;
         const int idx = CameraComboBox().SelectedIndex();
         winrt::hstring deviceId;
         if (idx >= 0 && static_cast<size_t>(idx) < m_cameraDeviceIds.size())
@@ -423,7 +477,7 @@ namespace winrt::Theremin::implementation
         CameraToggleButton().Content(winrt::box_value(L"Starting..."));
         StageStatusText().Text(L"Opening webcam stream...");
 
-        const bool started = co_await m_camera->StartAsync(
+        const bool started = co_await camera->StartAsync(
             deviceId,
             [weakThis](const uint8_t* bgra, int w, int h, int stride)
             {
@@ -434,36 +488,41 @@ namespace winrt::Theremin::implementation
             });
 
         auto strongThis = weakThis.get();
-        if (!strongThis || strongThis->m_closing)
+        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
         {
             co_return;
         }
 
-        strongThis->CameraToggleButton().IsEnabled(true);
         if (started)
         {
+            strongThis->CameraToggleButton().IsEnabled(true);
             strongThis->CameraToggleButton().Content(winrt::box_value(L"Stop Webcam"));
             strongThis->PracticeHintPanel().Visibility(Visibility::Collapsed);
             strongThis->StageStatusText().Text(
                 L"Webcam live — hold left hand up for volume, right hand near pitch antenna");
         }
-        else
+        else if (!camera->IsRunning())
         {
+            strongThis->CameraToggleButton().IsEnabled(true);
             strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
             strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
-            const auto err = strongThis->m_camera->GetLastError();
-            strongThis->StageStatusText().Text(err.empty() ? L"Could not start webcam." : err);
+            const auto err = camera->GetLastError();
+            if (!err.empty())
+            {
+                strongThis->StageStatusText().Text(err);
+            }
         }
     }
 
     winrt::fire_and_forget MainWindow::StopCameraAsync()
     {
         auto weakThis = get_weak();
+        auto camera = m_camera;
         CameraToggleButton().IsEnabled(false);
-        co_await m_camera->StopAsync();
+        co_await camera->StopAsync();
 
         auto strongThis = weakThis.get();
-        if (!strongThis || strongThis->m_closing)
+        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
         {
             co_return;
         }
@@ -495,7 +554,7 @@ namespace winrt::Theremin::implementation
         int height,
         int strideBytes)
     {
-        if (m_closing || mirroredBgra == nullptr || width <= 0 || height <= 0)
+        if (m_closing.load(std::memory_order_acquire) || mirroredBgra == nullptr || width <= 0 || height <= 0)
         {
             return;
         }
@@ -628,13 +687,45 @@ namespace winrt::Theremin::implementation
             L"Background calibrated for Built-in CV — move hands into the left/right zones to play");
     }
 
+    winrt::fire_and_forget MainWindow::LoadModelsAsync(bool showStatusBanner)
+    {
+        if (m_loadingModels)
+        {
+            co_return;
+        }
+        m_loadingModels = true;
+        ReloadModelsButton().IsEnabled(false);
+        ModelInfoText().Text(L"Loading ONNX models...");
+
+        winrt::apartment_context uiThread;
+        auto weakThis = get_weak();
+        auto tracker = m_tracker;
+
+        co_await winrt::resume_background();
+        const bool loaded = tracker->LoadModels();
+        const std::string summary = tracker->GetModelStatusSummary();
+
+        co_await uiThread;
+        auto strongThis = weakThis.get();
+        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
+        {
+            co_return;
+        }
+
+        strongThis->m_loadingModels = false;
+        strongThis->ReloadModelsButton().IsEnabled(true);
+        strongThis->ModelInfoText().Text(Utf8ToHString(summary));
+        if (showStatusBanner)
+        {
+            strongThis->StageStatusText().Text(loaded
+                ? L"ONNX MediaPipe models loaded successfully!"
+                : L"ONNX models still missing in models/ — run scripts\\Download-Models.ps1");
+        }
+    }
+
     void MainWindow::ReloadModelsButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        const bool loaded = m_tracker->LoadModels();
-        ModelInfoText().Text(Utf8ToHString(m_tracker->GetModelStatusSummary()));
-        StageStatusText().Text(loaded
-            ? L"ONNX MediaPipe models loaded successfully!"
-            : L"ONNX models still missing in models/ — run scripts\\Download-Models.ps1");
+        LoadModelsAsync(true);
     }
 
     void MainWindow::WaveformComboBox_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
@@ -771,7 +862,15 @@ namespace winrt::Theremin::implementation
         UpdatePointerPracticeControl(e.GetCurrentPoint(HudCanvas()).Position(), false);
     }
 
-    void MainWindow::HudCanvas_PointerExited(IInspectable const&, PointerRoutedEventArgs const& e)
+    void MainWindow::HudCanvas_PointerCanceled(IInspectable const&, PointerRoutedEventArgs const& e)
+    {
+        if (!m_pointerActive) return;
+        m_pointerActive = false;
+        HudCanvas().ReleasePointerCapture(e.Pointer());
+        UpdatePointerPracticeControl(e.GetCurrentPoint(HudCanvas()).Position(), false);
+    }
+
+    void MainWindow::HudCanvas_PointerCaptureLost(IInspectable const&, PointerRoutedEventArgs const& e)
     {
         if (!m_pointerActive) return;
         m_pointerActive = false;
@@ -780,7 +879,6 @@ namespace winrt::Theremin::implementation
 
     void MainWindow::UpdateVideoSurface()
     {
-        std::vector<uint8_t> frameCopy;
         int w = 0;
         int h = 0;
         {
@@ -791,7 +889,7 @@ namespace winrt::Theremin::implementation
             }
             w = m_frameWidth;
             h = m_frameHeight;
-            frameCopy = m_latestBgra;
+            m_uiFrameScratch.swap(m_latestBgra);
             m_hasNewVideoFrame = false;
         }
 
@@ -809,9 +907,9 @@ namespace winrt::Theremin::implementation
         if (SUCCEEDED(byteAccess->Buffer(&dstBytes)) && dstBytes != nullptr)
         {
             const size_t copyBytes = (std::min)(
-                frameCopy.size(),
+                m_uiFrameScratch.size(),
                 static_cast<size_t>(pixelBuffer.Length()));
-            std::memcpy(dstBytes, frameCopy.data(), copyBytes);
+            std::memcpy(dstBytes, m_uiFrameScratch.data(), copyBytes);
             m_videoBitmap.Invalidate();
         }
     }
@@ -936,7 +1034,46 @@ namespace winrt::Theremin::implementation
 
     void MainWindow::OnUiTimerTick(DispatcherQueueTimer const&, IInspectable const&)
     {
-        if (m_closing) return;
+        if (m_closing.load(std::memory_order_acquire)) return;
+
+        // Reflect WASAPI disconnect / automatic reconnect transitions in the UI
+        if (m_audioEngine)
+        {
+            const bool audioRunning = m_audioEngine->IsRunning();
+            const uint32_t audioSr = m_audioEngine->GetSampleRate();
+            const std::wstring audioErr = audioRunning ? std::wstring{} : m_audioEngine->GetLastError();
+            if (audioRunning != m_lastAudioRunning ||
+                audioSr != m_lastAudioSampleRate ||
+                audioErr != m_lastAudioError)
+            {
+                m_lastAudioRunning = audioRunning;
+                m_lastAudioSampleRate = audioSr;
+                m_lastAudioError = audioErr;
+
+                if (audioRunning)
+                {
+                    wchar_t srBuf[64]{};
+                    swprintf_s(srBuf, L"WASAPI %u Hz", audioSr);
+                    SampleRateText().Text(srBuf);
+                    if (!m_synth->IsMuted())
+                    {
+                        AudioLedDot().Fill(m_audioLiveBrush);
+                    }
+                }
+                else
+                {
+                    SampleRateText().Text(L"WASAPI Reconnecting...");
+                    if (!m_synth->IsMuted())
+                    {
+                        AudioLedDot().Fill(m_audioDisconnectedBrush);
+                    }
+                    if (!audioErr.empty())
+                    {
+                        StageStatusText().Text(audioErr.c_str());
+                    }
+                }
+            }
+        }
 
         UpdateVideoSurface();
 
@@ -1010,9 +1147,12 @@ namespace winrt::Theremin::implementation
         // Map cents [-50, +50] -> marker X [0, 120] on the 130px TuningCanvas
         const double tuningNorm = Clamp((note.cents + 50.0) / 100.0, 0.0, 1.0);
         Canvas::SetLeft(TuningMarker(), tuningNorm * 120.0);
-        TuningMarker().Fill(SolidColorBrush(std::abs(note.cents) < 8.0
-            ? Color{ 255, 34, 197, 94 }
-            : Color{ 255, 245, 158, 11 }));
+        const bool inTune = std::abs(note.cents) < 8.0;
+        if (inTune != m_tuningMarkerInTune)
+        {
+            m_tuningMarkerInTune = inTune;
+            TuningMarker().Fill(inTune ? m_inTuneBrush : m_outOfTuneBrush);
+        }
 
         const int volPct = static_cast<int>(std::lround(Clamp(telemetry.currentGain, 0.0, 1.0) * 100.0));
         wchar_t volBuf[32]{};

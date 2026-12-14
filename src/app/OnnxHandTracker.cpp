@@ -86,13 +86,9 @@ OnnxHandTracker::ModelIoInfo OnnxHandTracker::InspectSessionIo(const Ort::Sessio
 
     const size_t outCount = session.GetOutputCount();
     info.outputNames.reserve(outCount);
-    info.outputNamePtrs.reserve(outCount);
     for (size_t i = 0; i < outCount; ++i) {
         auto outName = session.GetOutputNameAllocated(i, allocator);
         info.outputNames.emplace_back(outName.get());
-    }
-    for (const auto& name : info.outputNames) {
-        info.outputNamePtrs.push_back(name.c_str());
     }
     return info;
 }
@@ -159,8 +155,8 @@ bool OnnxHandTracker::LoadModels(const std::filesystem::path& optionalModelsDir)
 
     m_palmSession.reset();
     m_handSession.reset();
-    m_onnxReady = false;
-    m_usingDirectML = false;
+    m_onnxReady.store(false, std::memory_order_release);
+    m_usingDirectML.store(false, std::memory_order_release);
 
     const auto modelsDir = FindModelsDirectory(optionalModelsDir);
     if (modelsDir.empty()) {
@@ -180,15 +176,17 @@ bool OnnxHandTracker::LoadModels(const std::filesystem::path& optionalModelsDir)
         return false;
     }
 
-    m_onnxReady = true;
-    m_usingDirectML = (palmDml && handDml);
-    m_modelStatus = m_usingDirectML
+    const bool usingDml = (palmDml && handDml);
+    m_onnxReady.store(true, std::memory_order_release);
+    m_usingDirectML.store(usingDml, std::memory_order_release);
+    m_modelStatus = usingDml
         ? "ONNX Runtime DirectML GPU (MediaPipe 21-pt)"
         : "ONNX Runtime CPU (MediaPipe 21-pt)";
     return true;
 }
 
 std::string OnnxHandTracker::GetModelStatusSummary() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_modelStatus;
 }
 
@@ -210,7 +208,9 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
     const auto start = std::chrono::steady_clock::now();
 
     TrackingFrameResult result;
-    result.activeBackend = m_usingDirectML ? TrackingBackend::OnnxDirectML : TrackingBackend::OnnxCpu;
+    result.activeBackend = m_usingDirectML.load(std::memory_order_acquire)
+        ? TrackingBackend::OnnxDirectML
+        : TrackingBackend::OnnxCpu;
     result.statusText = m_modelStatus;
 
     try {
@@ -231,13 +231,18 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
             palmInputShape.size());
 
         const char* palmInNames[] = { m_palmIo.inputName.c_str() };
+        std::vector<const char*> palmOutNames;
+        palmOutNames.reserve(m_palmIo.outputNames.size());
+        for (const auto& name : m_palmIo.outputNames) {
+            palmOutNames.push_back(name.c_str());
+        }
         auto palmOutputs = m_palmSession->Run(
             Ort::RunOptions{nullptr},
             palmInNames,
             &palmInputTensor,
             1,
-            m_palmIo.outputNamePtrs.data(),
-            m_palmIo.outputNamePtrs.size());
+            palmOutNames.data(),
+            palmOutNames.size());
 
         // Identify regressors [1, 2016, 18] and scores [1, 2016, 1] by tensor shape
         const float* regressors = nullptr;
@@ -264,6 +269,11 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
             : std::array<int64_t, 4>{1, 3, handSize, handSize};
 
         const char* handInNames[] = { m_handIo.inputName.c_str() };
+        std::vector<const char*> handOutNames;
+        handOutNames.reserve(m_handIo.outputNames.size());
+        for (const auto& name : m_handIo.outputNames) {
+            handOutNames.push_back(name.c_str());
+        }
 
         for (const auto& palm : palms) {
             const HandCropTransform crop = ComputeHandCropFromPalm(palm, handSize);
@@ -282,8 +292,8 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
                 handInNames,
                 &handInputTensor,
                 1,
-                m_handIo.outputNamePtrs.data(),
-                m_handIo.outputNamePtrs.size());
+                handOutNames.data(),
+                handOutNames.size());
 
             // OpenCV Zoo handpose_estimation_mediapipe_2023feb.onnx outputs in order:
             // [0] screen landmarks (1, 63), [1] presence confidence (1, 1),
@@ -343,7 +353,7 @@ TrackingFrameResult OnnxHandTracker::ProcessFrame(
     }
 
     if (preference == TrackingModePreference::OnnxOnly) {
-        if (!m_onnxReady) {
+        if (!m_onnxReady.load(std::memory_order_acquire)) {
             TrackingFrameResult res;
             res.activeBackend = TrackingBackend::None;
             res.statusText = "ONNX models missing — run scripts\\Download-Models.ps1 or switch to Auto/Built-in CV";
@@ -353,7 +363,7 @@ TrackingFrameResult OnnxHandTracker::ProcessFrame(
     }
 
     // AutoOnnxWithCvFallback
-    if (m_onnxReady) {
+    if (m_onnxReady.load(std::memory_order_acquire)) {
         return RunOnnxPipeline(mirroredBgra, width, height, strideBytes);
     }
     return m_cvFallback.ProcessFrame(mirroredBgra, width, height, strideBytes);

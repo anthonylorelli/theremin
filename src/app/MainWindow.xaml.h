@@ -85,7 +85,10 @@ namespace winrt::Theremin::implementation
         void HudCanvas_PointerReleased(
             winrt::Windows::Foundation::IInspectable const& sender,
             winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& e);
-        void HudCanvas_PointerExited(
+        void HudCanvas_PointerCanceled(
+            winrt::Windows::Foundation::IInspectable const& sender,
+            winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& e);
+        void HudCanvas_PointerCaptureLost(
             winrt::Windows::Foundation::IInspectable const& sender,
             winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& e);
 
@@ -111,6 +114,7 @@ namespace winrt::Theremin::implementation
         winrt::fire_and_forget ToggleCameraAsync();
         winrt::fire_and_forget StartSelectedCameraAsync();
         winrt::fire_and_forget StopCameraAsync();
+        winrt::fire_and_forget LoadModelsAsync(bool showStatusBanner);
 
         void OnCameraFrameReceived(
             const uint8_t* mirroredBgra,
@@ -135,13 +139,15 @@ namespace winrt::Theremin::implementation
         void ApplyMuteState(bool muted);
 
         bool m_uiInitialized = false;
-        bool m_closing = false;
+        bool m_populatingCameras = false;
+        bool m_loadingModels = false;
+        std::atomic<bool> m_closing{ false };
 
         // Audio & Vision subsystems
         std::shared_ptr<theremin::core::ThereminSynth> m_synth;
         std::unique_ptr<theremin::app::WasapiAudioEngine> m_audioEngine;
-        std::unique_ptr<theremin::app::OnnxHandTracker> m_tracker;
-        std::unique_ptr<theremin::app::CameraCaptureService> m_camera;
+        std::shared_ptr<theremin::app::OnnxHandTracker> m_tracker;
+        std::shared_ptr<theremin::app::CameraCaptureService> m_camera;
         std::mutex m_mapperMutex;
         theremin::core::HandThereminMapper m_mapper;
 
@@ -155,6 +161,7 @@ namespace winrt::Theremin::implementation
         // Shared latest frame + tracking state (written by camera thread, read by 60 Hz UI timer)
         std::mutex m_frameMutex;
         std::vector<uint8_t> m_latestBgra;
+        std::vector<uint8_t> m_uiFrameScratch;
         int m_frameWidth = 0;
         int m_frameHeight = 0;
         bool m_hasNewVideoFrame = false;
@@ -166,11 +173,23 @@ namespace winrt::Theremin::implementation
         // Mouse / Touch Practice state
         bool m_pointerActive = false;
 
+        // Cached audio status to detect device disconnect/reconnect transitions on the UI timer
+        bool m_lastAudioRunning = false;
+        uint32_t m_lastAudioSampleRate = 0;
+        std::wstring m_lastAudioError;
+
         // WinUI 3 rendering surfaces & pre-allocated HUD visuals
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_videoBitmap{ nullptr };
         int m_bitmapW = 0;
         int m_bitmapH = 0;
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_uiTimer{ nullptr };
+
+        winrt::Microsoft::UI::Xaml::Media::SolidColorBrush m_inTuneBrush{ nullptr };
+        winrt::Microsoft::UI::Xaml::Media::SolidColorBrush m_outOfTuneBrush{ nullptr };
+        bool m_tuningMarkerInTune = false;
+        winrt::Microsoft::UI::Xaml::Media::SolidColorBrush m_audioLiveBrush{ nullptr };
+        winrt::Microsoft::UI::Xaml::Media::SolidColorBrush m_audioMutedBrush{ nullptr };
+        winrt::Microsoft::UI::Xaml::Media::SolidColorBrush m_audioDisconnectedBrush{ nullptr };
 
         winrt::Microsoft::UI::Xaml::Shapes::Line m_centerDivider{ nullptr };
         winrt::Microsoft::UI::Xaml::Shapes::Rectangle m_pitchAntennaRod{ nullptr };

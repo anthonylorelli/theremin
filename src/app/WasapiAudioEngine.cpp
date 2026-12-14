@@ -62,6 +62,16 @@ WasapiAudioEngine::~WasapiAudioEngine() {
     Stop();
 }
 
+std::wstring WasapiAudioEngine::GetLastError() const {
+    std::lock_guard<std::mutex> lock(m_errorMutex);
+    return m_lastError;
+}
+
+void WasapiAudioEngine::SetLastError(std::wstring err) {
+    std::lock_guard<std::mutex> lock(m_errorMutex);
+    m_lastError = std::move(err);
+}
+
 bool WasapiAudioEngine::Start(std::wstring& outError) {
     if (m_running.load(std::memory_order_acquire)) {
         return true;
@@ -70,22 +80,43 @@ bool WasapiAudioEngine::Start(std::wstring& outError) {
     Stop();
 
     m_stopRequested.store(false, std::memory_order_release);
-    m_initSucceeded = false;
-    m_initError.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_errorMutex);
+        m_initSucceeded = false;
+        m_initError.clear();
+        m_lastError.clear();
+    }
 
     m_stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     m_initDoneEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (m_stopEvent == nullptr || m_initDoneEvent == nullptr) {
         outError = L"Failed to create audio synchronization events.";
+        SetLastError(outError);
         Stop();
         return false;
     }
 
     m_thread = std::thread(&WasapiAudioEngine::RenderThreadProc, this);
-    ::WaitForSingleObject(m_initDoneEvent, 5000);
+    const DWORD waitRes = ::WaitForSingleObject(m_initDoneEvent, 5000);
 
-    if (!m_initSucceeded) {
-        outError = m_initError.empty() ? L"Audio engine initialization failed." : m_initError;
+    if (waitRes != WAIT_OBJECT_0) {
+        Stop();
+        outError = L"Audio engine initialization timed out.";
+        SetLastError(outError);
+        return false;
+    }
+
+    bool initOk = false;
+    std::wstring initErr;
+    {
+        std::lock_guard<std::mutex> lock(m_errorMutex);
+        initOk = m_initSucceeded;
+        initErr = m_initError;
+    }
+
+    if (!initOk) {
+        outError = initErr.empty() ? L"Audio engine initialization failed." : initErr;
+        SetLastError(outError);
         Stop();
         return false;
     }
@@ -112,17 +143,25 @@ void WasapiAudioEngine::Stop() {
     m_running.store(false, std::memory_order_release);
 }
 
-void WasapiAudioEngine::RenderThreadProc() {
-    const HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool uninitCom = SUCCEEDED(comHr);
-
-    auto signalInitFailed = [&](std::wstring msg) {
-        m_initError = std::move(msg);
-        m_initSucceeded = false;
+WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notifyInit, std::wstring& outError) {
+    auto signalInit = [&](bool ok, std::wstring msg) {
+        if (!notifyInit) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_errorMutex);
+            m_initSucceeded = ok;
+            m_initError = std::move(msg);
+        }
         if (m_initDoneEvent != nullptr) {
             ::SetEvent(static_cast<HANDLE>(m_initDoneEvent));
         }
     };
+
+    if (m_stopRequested.load(std::memory_order_acquire)) {
+        signalInit(false, L"Audio engine start canceled.");
+        return SessionOutcome::Stopped;
+    }
 
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;
     HRESULT hr = ::CoCreateInstance(
@@ -131,42 +170,42 @@ void WasapiAudioEngine::RenderThreadProc() {
         CLSCTX_ALL,
         IID_PPV_ARGS(enumerator.put()));
     if (FAILED(hr)) {
-        signalInitFailed(FormatHResult(L"CoCreateInstance(MMDeviceEnumerator) failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"CoCreateInstance(MMDeviceEnumerator) failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     winrt::com_ptr<IMMDevice> device;
     hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put());
     if (FAILED(hr)) {
-        signalInitFailed(FormatHResult(L"No default audio output device found", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"No default audio output device found", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     winrt::com_ptr<IAudioClient> audioClient;
     hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, audioClient.put_void());
     if (FAILED(hr)) {
-        signalInitFailed(FormatHResult(L"IMMDevice::Activate(IAudioClient) failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IMMDevice::Activate(IAudioClient) failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     WAVEFORMATEX* mixFormat = nullptr;
     hr = audioClient->GetMixFormat(&mixFormat);
     if (FAILED(hr) || mixFormat == nullptr) {
-        signalInitFailed(FormatHResult(L"IAudioClient::GetMixFormat failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::GetMixFormat failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     const bool useFloat = IsIeeeFloatFormat(mixFormat);
     const bool usePcm16 = !useFloat && IsPcm16Format(mixFormat);
     if (!useFloat && !usePcm16) {
         ::CoTaskMemFree(mixFormat);
-        signalInitFailed(L"Unsupported WASAPI mix format (expected 32-bit float or 16-bit PCM).");
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = L"Unsupported WASAPI mix format (expected 32-bit float or 16-bit PCM).";
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     const uint32_t sampleRate = mixFormat->nSamplesPerSec;
@@ -203,42 +242,42 @@ void WasapiAudioEngine::RenderThreadProc() {
     mixFormat = nullptr;
 
     if (FAILED(hr)) {
-        signalInitFailed(FormatHResult(L"IAudioClient::Initialize failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::Initialize failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     HANDLE bufferReadyEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (bufferReadyEvent == nullptr) {
-        signalInitFailed(L"Failed to create WASAPI buffer event.");
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = L"Failed to create WASAPI buffer event.";
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     hr = audioClient->SetEventHandle(bufferReadyEvent);
     if (FAILED(hr)) {
         ::CloseHandle(bufferReadyEvent);
-        signalInitFailed(FormatHResult(L"IAudioClient::SetEventHandle failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::SetEventHandle failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     UINT32 bufferFrameCount = 0;
     hr = audioClient->GetBufferSize(&bufferFrameCount);
     if (FAILED(hr) || bufferFrameCount == 0) {
         ::CloseHandle(bufferReadyEvent);
-        signalInitFailed(FormatHResult(L"IAudioClient::GetBufferSize failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::GetBufferSize failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     winrt::com_ptr<IAudioRenderClient> renderClient;
     hr = audioClient->GetService(IID_PPV_ARGS(renderClient.put()));
     if (FAILED(hr)) {
         ::CloseHandle(bufferReadyEvent);
-        signalInitFailed(FormatHResult(L"IAudioClient::GetService(IAudioRenderClient) failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::GetService(IAudioRenderClient) failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     // Pre-allocate stereo scratch buffer once (zero allocations inside the render loop)
@@ -250,37 +289,50 @@ void WasapiAudioEngine::RenderThreadProc() {
         renderClient->ReleaseBuffer(bufferFrameCount, AUDCLNT_BUFFERFLAGS_SILENT);
     }
 
+    if (m_stopRequested.load(std::memory_order_acquire)) {
+        ::CloseHandle(bufferReadyEvent);
+        signalInit(false, L"Audio engine start canceled.");
+        return SessionOutcome::Stopped;
+    }
+
     hr = audioClient->Start();
     if (FAILED(hr)) {
         ::CloseHandle(bufferReadyEvent);
-        signalInitFailed(FormatHResult(L"IAudioClient::Start failed", hr));
-        if (uninitCom) ::CoUninitialize();
-        return;
+        outError = FormatHResult(L"IAudioClient::Start failed", hr);
+        signalInit(false, outError);
+        return SessionOutcome::Failed;
     }
 
     // Boost thread scheduling class for real-time audio
     DWORD mmcssTaskIndex = 0;
     HANDLE mmcssHandle = ::AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
 
+    SetLastError(L"");
     m_running.store(true, std::memory_order_release);
-    m_initSucceeded = true;
-    if (m_initDoneEvent != nullptr) {
-        ::SetEvent(static_cast<HANDLE>(m_initDoneEvent));
-    }
+    signalInit(true, L"");
 
     HANDLE waitHandles[2] = { static_cast<HANDLE>(m_stopEvent), bufferReadyEvent };
+    SessionOutcome outcome = SessionOutcome::Stopped;
 
     while (!m_stopRequested.load(std::memory_order_acquire)) {
         const DWORD waitRes = ::WaitForMultipleObjects(2, waitHandles, FALSE, 250);
         if (waitRes == WAIT_OBJECT_0) {
-            break; // Stop requested
+            outcome = SessionOutcome::Stopped;
+            break;
         }
         if (waitRes != WAIT_OBJECT_0 + 1) {
             continue;
         }
 
         UINT32 paddingFrames = 0;
-        if (FAILED(audioClient->GetCurrentPadding(&paddingFrames))) {
+        hr = audioClient->GetCurrentPadding(&paddingFrames);
+        if (FAILED(hr)) {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                outcome = SessionOutcome::DeviceInvalidated;
+            } else {
+                outError = FormatHResult(L"IAudioClient::GetCurrentPadding failed", hr);
+                outcome = SessionOutcome::Failed;
+            }
             break;
         }
         if (paddingFrames >= bufferFrameCount) {
@@ -289,7 +341,14 @@ void WasapiAudioEngine::RenderThreadProc() {
 
         const UINT32 framesToWrite = bufferFrameCount - paddingFrames;
         BYTE* dstBuffer = nullptr;
-        if (FAILED(renderClient->GetBuffer(framesToWrite, &dstBuffer)) || dstBuffer == nullptr) {
+        hr = renderClient->GetBuffer(framesToWrite, &dstBuffer);
+        if (FAILED(hr) || dstBuffer == nullptr) {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                outcome = SessionOutcome::DeviceInvalidated;
+            } else {
+                outError = FormatHResult(L"IAudioRenderClient::GetBuffer failed", hr);
+                outcome = SessionOutcome::Failed;
+            }
             break;
         }
 
@@ -339,7 +398,16 @@ void WasapiAudioEngine::RenderThreadProc() {
             }
         }
 
-        renderClient->ReleaseBuffer(framesToWrite, 0);
+        hr = renderClient->ReleaseBuffer(framesToWrite, 0);
+        if (FAILED(hr)) {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                outcome = SessionOutcome::DeviceInvalidated;
+            } else {
+                outError = FormatHResult(L"IAudioRenderClient::ReleaseBuffer failed", hr);
+                outcome = SessionOutcome::Failed;
+            }
+            break;
+        }
     }
 
     audioClient->Stop();
@@ -348,7 +416,41 @@ void WasapiAudioEngine::RenderThreadProc() {
     }
     ::CloseHandle(bufferReadyEvent);
     m_running.store(false, std::memory_order_release);
+    return outcome;
+}
 
+void WasapiAudioEngine::RenderThreadProc() {
+    const HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitCom = SUCCEEDED(comHr);
+
+    bool isInitial = true;
+    while (!m_stopRequested.load(std::memory_order_acquire)) {
+        std::wstring sessionErr;
+        const SessionOutcome outcome = RunAudioSession(isInitial, sessionErr);
+        const bool wasInitial = isInitial;
+        isInitial = false;
+
+        if (outcome == SessionOutcome::Stopped || m_stopRequested.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        if (wasInitial && outcome == SessionOutcome::Failed) {
+            SetLastError(sessionErr);
+            break;
+        }
+
+        // Audio device was disconnected/switched (or reconnect attempt failed): wait briefly and retry
+        SetLastError(outcome == SessionOutcome::DeviceInvalidated
+            ? L"Audio device changed — reconnecting..."
+            : (sessionErr.empty() ? L"Audio output disconnected — retrying..." : sessionErr));
+
+        const DWORD delayMs = (outcome == SessionOutcome::DeviceInvalidated) ? 250 : 1000;
+        if (::WaitForSingleObject(static_cast<HANDLE>(m_stopEvent), delayMs) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
+
+    m_running.store(false, std::memory_order_release);
     if (uninitCom) {
         ::CoUninitialize();
     }

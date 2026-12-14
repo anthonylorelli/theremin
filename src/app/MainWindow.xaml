@@ -217,7 +217,8 @@
                             PointerPressed="HudCanvas_PointerPressed"
                             PointerMoved="HudCanvas_PointerMoved"
                             PointerReleased="HudCanvas_PointerReleased"
-                            PointerExited="HudCanvas_PointerExited" />
+                            PointerCanceled="HudCanvas_PointerCanceled"
+                            PointerCaptureLost="HudCanvas_PointerCaptureLost" />
 
                         <!-- Corner Zone Labels -->
                         <Border

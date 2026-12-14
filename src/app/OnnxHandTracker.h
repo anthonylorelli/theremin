@@ -6,6 +6,7 @@
 
 #include <onnxruntime_cxx_api.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -30,8 +31,8 @@ public:
     /// (DirectML GPU preferred, automatic CPU fallback).
     bool LoadModels(const std::filesystem::path& optionalModelsDir = {});
 
-    bool IsOnnxReady() const noexcept { return m_onnxReady; }
-    bool IsUsingDirectML() const noexcept { return m_usingDirectML; }
+    bool IsOnnxReady() const noexcept { return m_onnxReady.load(std::memory_order_acquire); }
+    bool IsUsingDirectML() const noexcept { return m_usingDirectML.load(std::memory_order_acquire); }
     std::string GetModelStatusSummary() const;
 
     /// Requests background calibration on the built-in CV fallback tracker.
@@ -50,7 +51,6 @@ private:
     struct ModelIoInfo {
         std::string inputName;
         std::vector<std::string> outputNames;
-        std::vector<const char*> outputNamePtrs;
         theremin::core::TensorLayout layout = theremin::core::TensorLayout::NHWC;
         int inputHeight = 192;
         int inputWidth = 192;
@@ -73,7 +73,7 @@ private:
         int height,
         int strideBytes);
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     Ort::Env m_env;
     Ort::MemoryInfo m_cpuMemInfo;
     std::unique_ptr<Ort::Session> m_palmSession;
@@ -87,8 +87,8 @@ private:
 
     theremin::core::FallbackCvHandTracker m_cvFallback;
 
-    bool m_onnxReady = false;
-    bool m_usingDirectML = false;
+    std::atomic<bool> m_onnxReady{ false };
+    std::atomic<bool> m_usingDirectML{ false };
     std::string m_modelStatus = "ONNX models not loaded (using Built-in CV fallback)";
 };
 

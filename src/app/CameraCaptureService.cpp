@@ -20,19 +20,49 @@ using namespace winrt::Windows::Media::Capture::Frames;
 using namespace winrt::Windows::Media::MediaProperties;
 
 CameraCaptureService::~CameraCaptureService() {
+    Shutdown();
+}
+
+void CameraCaptureService::DrainInFlightFrame() noexcept {
+    std::unique_lock<std::mutex> lock(m_processingWaitMutex);
+    m_processingCv.wait(lock, [this] {
+        return !m_processingFrame.load(std::memory_order_acquire);
+    });
+}
+
+void CameraCaptureService::Shutdown() {
+    m_operationEpoch.fetch_add(1, std::memory_order_acq_rel);
     m_running.store(false, std::memory_order_release);
-    if (m_frameReader != nullptr) {
-        try {
-            m_frameReader.FrameArrived(m_frameArrivedToken);
-            m_frameReader.Close();
-        } catch (...) {}
-        m_frameReader = nullptr;
+
+    MediaFrameReader reader{ nullptr };
+    winrt::event_token token{};
+    MediaCapture capture{ nullptr };
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        reader = std::move(m_frameReader);
+        token = m_frameArrivedToken;
+        m_frameArrivedToken = {};
+        capture = std::move(m_mediaCapture);
     }
-    if (m_mediaCapture != nullptr) {
+
+    if (reader != nullptr) {
         try {
-            m_mediaCapture.Close();
+            reader.FrameArrived(token);
+            reader.Close();
         } catch (...) {}
-        m_mediaCapture = nullptr;
+    }
+
+    DrainInFlightFrame();
+
+    if (capture != nullptr) {
+        try {
+            capture.Close();
+        } catch (...) {}
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_callback = nullptr;
     }
 }
 
@@ -45,20 +75,81 @@ IAsyncOperation<DeviceInformationCollection> CameraCaptureService::EnumerateCame
     return DeviceInformation::FindAllAsync(DeviceClass::VideoCapture);
 }
 
+IAsyncAction CameraCaptureService::StopCurrentReaderAsync() {
+    auto self = shared_from_this();
+    self->m_running.store(false, std::memory_order_release);
+
+    MediaFrameReader reader{ nullptr };
+    winrt::event_token token{};
+    MediaCapture capture{ nullptr };
+    {
+        std::lock_guard<std::mutex> lock(self->m_stateMutex);
+        reader = std::move(self->m_frameReader);
+        token = self->m_frameArrivedToken;
+        self->m_frameArrivedToken = {};
+        capture = std::move(self->m_mediaCapture);
+    }
+
+    if (reader != nullptr) {
+        try {
+            reader.FrameArrived(token);
+            co_await reader.StopAsync();
+            reader.Close();
+        } catch (...) {}
+    }
+
+    self->DrainInFlightFrame();
+
+    if (capture != nullptr) {
+        try {
+            capture.Close();
+        } catch (...) {}
+    }
+}
+
 IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, FrameCallback callback) {
-    co_await StopAsync();
+    auto self = shared_from_this();
+    const uint64_t myEpoch = self->m_operationEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    co_await self->StopCurrentReaderAsync();
+
+    if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+        co_return false;
+    }
 
     {
-        std::lock_guard<std::mutex> lock(m_errorMutex);
-        m_lastError = L"";
+        std::lock_guard<std::mutex> lock(self->m_errorMutex);
+        self->m_lastError = L"";
     }
-    m_callback = std::move(callback);
 
     bool failed = false;
     winrt::hstring failureMsg;
 
+    MediaCapture capture{ nullptr };
+    MediaFrameReader reader{ nullptr };
+    winrt::event_token token{};
+
+    auto cleanupLocal = [&]() {
+        if (reader != nullptr) {
+            try {
+                if (token.value != 0) {
+                    reader.FrameArrived(token);
+                    token = {};
+                }
+                reader.Close();
+            } catch (...) {}
+            reader = nullptr;
+        }
+        if (capture != nullptr) {
+            try {
+                capture.Close();
+            } catch (...) {}
+            capture = nullptr;
+        }
+    };
+
     try {
-        MediaCapture capture;
+        capture = MediaCapture();
         MediaCaptureInitializationSettings settings;
         settings.StreamingCaptureMode(StreamingCaptureMode::Video);
         settings.MemoryPreference(MediaCaptureMemoryPreference::Cpu);
@@ -68,6 +159,10 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
         }
 
         co_await capture.InitializeAsync(settings);
+        if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+            cleanupLocal();
+            co_return false;
+        }
 
         // Locate a color video frame source
         MediaFrameSource colorSource{ nullptr };
@@ -80,9 +175,9 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
         }
 
         if (colorSource == nullptr) {
-            capture.Close();
-            std::lock_guard<std::mutex> lock(m_errorMutex);
-            m_lastError = L"Selected camera does not expose a Color video stream.";
+            cleanupLocal();
+            std::lock_guard<std::mutex> lock(self->m_errorMutex);
+            self->m_lastError = L"Selected camera does not expose a Color video stream.";
             co_return false;
         }
 
@@ -123,57 +218,79 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
             } catch (...) {
                 // Keep camera's default format if driver rejects format switch
             }
+            if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+                cleanupLocal();
+                co_return false;
+            }
         }
 
-        auto reader = co_await capture.CreateFrameReaderAsync(colorSource, MediaEncodingSubtypes::Bgra8());
+        reader = co_await capture.CreateFrameReaderAsync(colorSource, MediaEncodingSubtypes::Bgra8());
+        if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+            cleanupLocal();
+            co_return false;
+        }
         reader.AcquisitionMode(MediaFrameReaderAcquisitionMode::Realtime);
 
-        m_mediaCapture = std::move(capture);
-        m_frameReader = std::move(reader);
-        m_frameArrivedToken = m_frameReader.FrameArrived({ this, &CameraCaptureService::OnFrameArrived });
+        std::weak_ptr<CameraCaptureService> weakSelf = self;
+        token = reader.FrameArrived(
+            [weakSelf](MediaFrameReader const& sender, MediaFrameArrivedEventArgs const& args) {
+                if (auto locked = weakSelf.lock()) {
+                    locked->OnFrameArrived(sender, args);
+                }
+            });
 
-        const auto status = co_await m_frameReader.StartAsync();
+        {
+            std::lock_guard<std::mutex> lock(self->m_stateMutex);
+            if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+                cleanupLocal();
+                co_return false;
+            }
+            self->m_callback = std::move(callback);
+            self->m_mediaCapture = capture;
+            self->m_frameReader = reader;
+            self->m_frameArrivedToken = token;
+        }
+        self->m_running.store(true, std::memory_order_release);
+
+        const auto status = co_await reader.StartAsync();
+        if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
+            self->m_running.store(false, std::memory_order_release);
+            co_await self->StopCurrentReaderAsync();
+            co_return false;
+        }
+
         if (status != MediaFrameReaderStartStatus::Success) {
             failed = true;
             failureMsg = L"Unable to start webcam stream (another app may be using the camera, or Windows camera privacy is disabled).";
         } else {
-            m_running.store(true, std::memory_order_release);
             co_return true;
         }
     } catch (winrt::hresult_error const& ex) {
+        cleanupLocal();
         failed = true;
         failureMsg = L"Webcam initialization failed: " + ex.message();
     } catch (...) {
+        cleanupLocal();
         failed = true;
         failureMsg = L"Unexpected error while opening webcam.";
     }
 
     if (failed) {
-        co_await StopAsync();
-        std::lock_guard<std::mutex> lock(m_errorMutex);
-        m_lastError = failureMsg;
+        if (self->m_operationEpoch.load(std::memory_order_acquire) == myEpoch) {
+            co_await self->StopCurrentReaderAsync();
+            std::lock_guard<std::mutex> lock(self->m_errorMutex);
+            self->m_lastError = failureMsg;
+        }
     }
     co_return false;
 }
 
 IAsyncAction CameraCaptureService::StopAsync() {
-    m_running.store(false, std::memory_order_release);
-
-    if (m_frameReader != nullptr) {
-        try {
-            m_frameReader.FrameArrived(m_frameArrivedToken);
-            co_await m_frameReader.StopAsync();
-            m_frameReader.Close();
-        } catch (...) {}
-        m_frameReader = nullptr;
-    }
-
-    if (m_mediaCapture != nullptr) {
-        try {
-            m_mediaCapture.Close();
-        } catch (...) {}
-        m_mediaCapture = nullptr;
-    }
+    auto self = shared_from_this();
+    self->m_operationEpoch.fetch_add(1, std::memory_order_acq_rel);
+    co_await self->StopCurrentReaderAsync();
+    std::lock_guard<std::mutex> lock(self->m_stateMutex);
+    self->m_callback = nullptr;
 }
 
 void CameraCaptureService::OnFrameArrived(
@@ -190,9 +307,26 @@ void CameraCaptureService::OnFrameArrived(
     }
 
     struct ScopeReset {
-        std::atomic<bool>& flag;
-        ~ScopeReset() { flag.store(false, std::memory_order_release); }
-    } resetGuard{ m_processingFrame };
+        CameraCaptureService* service;
+        ~ScopeReset() {
+            {
+                std::lock_guard<std::mutex> lock(service->m_processingWaitMutex);
+                service->m_processingFrame.store(false, std::memory_order_release);
+            }
+            service->m_processingCv.notify_all();
+        }
+    } resetGuard{ this };
+
+    // Re-check after setting m_processingFrame so DrainInFlightFrame() can never miss this invocation
+    if (!m_running.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    FrameCallback callbackCopy;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        callbackCopy = m_callback;
+    }
 
     try {
         auto frameRef = sender.TryAcquireLatestFrame();
@@ -237,19 +371,28 @@ void CameraCaptureService::OnFrameArrived(
                 const int w = plane.Width;
                 const int h = plane.Height;
                 const int srcStride = plane.Stride;
-                const int dstStride = w * 4;
+                const int startIdx = plane.StartIndex;
 
-                m_mirroredBuffer.resize(static_cast<size_t>(dstStride) * static_cast<size_t>(h));
-                theremin::core::MirrorBgraHorizontal(
-                    srcBytes + plane.StartIndex,
-                    srcStride,
-                    m_mirroredBuffer.data(),
-                    dstStride,
-                    w,
-                    h);
+                if (w > 0 && h > 0 && startIdx >= 0 && srcStride >= w * 4) {
+                    const uint64_t requiredBytes =
+                        static_cast<uint64_t>(startIdx) +
+                        static_cast<uint64_t>(h - 1) * static_cast<uint64_t>(srcStride) +
+                        static_cast<uint64_t>(w) * 4u;
+                    if (requiredBytes <= static_cast<uint64_t>(capacity)) {
+                        const int dstStride = w * 4;
+                        m_mirroredBuffer.resize(static_cast<size_t>(dstStride) * static_cast<size_t>(h));
+                        theremin::core::MirrorBgraHorizontal(
+                            srcBytes + startIdx,
+                            srcStride,
+                            m_mirroredBuffer.data(),
+                            dstStride,
+                            w,
+                            h);
 
-                if (m_callback) {
-                    m_callback(m_mirroredBuffer.data(), w, h, dstStride);
+                        if (callbackCopy && m_running.load(std::memory_order_acquire)) {
+                            callbackCopy(m_mirroredBuffer.data(), w, h, dstStride);
+                        }
+                    }
                 }
             }
             reference.Close();
