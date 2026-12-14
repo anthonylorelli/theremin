@@ -1,0 +1,32 @@
+name: Build and Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  core-tests:
+    name: Core DSP & Vision Unit Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -S . -B build-core -DCMAKE_BUILD_TYPE=Release
+      - name: Build Core Tests
+        run: cmake --build build-core
+      - name: Run Unit Tests
+        run: ctest --test-dir build-core --output-on-failure
+
+  winui-build:
+    name: WinUI 3 C++/WinRT Build (Windows x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+      - name: Restore NuGet Packages
+        run: msbuild Theremin.sln /t:Restore /p:Configuration=Release /p:Platform=x64
+      - name: Build Theremin (Release x64)
+        run: msbuild Theremin.sln /p:Configuration=Release /p:Platform=x64 /m

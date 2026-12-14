@@ -1,0 +1,41 @@
+# Visual Studio / MSBuild artifacts
+.vs/
+*.user
+*.suo
+*.sln.docstates
+*.db
+*.opendb
+*.VC.db
+*.VC.VC.opendb
+ipch/
+x64/
+ARM64/
+Win32/
+Debug/
+Release/
+Generated Files/
+packages/
+obj/
+bin/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.pri
+*.winmd
+*.g.h
+*.g.cpp
+*.xaml.g.h
+*.xaml.g.hpp
+
+# CMake test builds
+build/
+build-core/
+CMakeCache.txt
+CMakeFiles/
+
+# Downloaded ONNX models (fetched via scripts/Download-Models.ps1)
+models/*.onnx
