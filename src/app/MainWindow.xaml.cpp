@@ -466,6 +466,7 @@ namespace winrt::Theremin::implementation
     {
         auto weakThis = get_weak();
         auto camera = m_camera;
+        const uint64_t opId = ++m_cameraUiOpId;
         const int idx = CameraComboBox().SelectedIndex();
         winrt::hstring deviceId;
         if (idx >= 0 && static_cast<size_t>(idx) < m_cameraDeviceIds.size())
@@ -488,7 +489,9 @@ namespace winrt::Theremin::implementation
             });
 
         auto strongThis = weakThis.get();
-        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
+        if (!strongThis ||
+            strongThis->m_closing.load(std::memory_order_acquire) ||
+            strongThis->m_cameraUiOpId != opId)
         {
             co_return;
         }
@@ -501,7 +504,7 @@ namespace winrt::Theremin::implementation
             strongThis->StageStatusText().Text(
                 L"Webcam live — hold left hand up for volume, right hand near pitch antenna");
         }
-        else if (!camera->IsRunning())
+        else
         {
             strongThis->CameraToggleButton().IsEnabled(true);
             strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
@@ -519,16 +522,14 @@ namespace winrt::Theremin::implementation
     {
         auto weakThis = get_weak();
         auto camera = m_camera;
+        const uint64_t opId = ++m_cameraUiOpId;
         CameraToggleButton().IsEnabled(false);
         co_await camera->StopAsync();
 
         auto strongThis = weakThis.get();
-        if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
-        {
-            co_return;
-        }
-
-        if (camera->IsRunning())
+        if (!strongThis ||
+            strongThis->m_closing.load(std::memory_order_acquire) ||
+            strongThis->m_cameraUiOpId != opId)
         {
             co_return;
         }
@@ -537,12 +538,6 @@ namespace winrt::Theremin::implementation
         strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
         strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
         strongThis->ClearVideoSurface();
-
-        if (static_cast<TrackingModePreference>(strongThis->m_trackingPreference.load()) !=
-            TrackingModePreference::MousePractice)
-        {
-            strongThis->m_synth->SetHandControl(0.5, 0.0);
-        }
         strongThis->StageStatusText().Text(L"Webcam stopped — start webcam or switch to Mouse Practice");
     }
 
@@ -559,11 +554,14 @@ namespace winrt::Theremin::implementation
 
         const auto now = std::chrono::steady_clock::now();
         double dtSec = 1.0 / 30.0;
-        if (m_lastCameraFrameTime.time_since_epoch().count() != 0)
         {
-            dtSec = std::chrono::duration<double>(now - m_lastCameraFrameTime).count();
+            std::lock_guard<std::mutex> lock(m_frameMutex);
+            if (m_lastCameraFrameTime.time_since_epoch().count() != 0)
+            {
+                dtSec = std::chrono::duration<double>(now - m_lastCameraFrameTime).count();
+            }
+            m_lastCameraFrameTime = now;
         }
-        m_lastCameraFrameTime = now;
 
         const auto pref = static_cast<TrackingModePreference>(
             m_trackingPreference.load(std::memory_order_relaxed));
@@ -901,6 +899,10 @@ namespace winrt::Theremin::implementation
         {
             std::lock_guard<std::mutex> mapperLock(m_mapperMutex);
             m_mapper.Reset();
+        }
+        if (!mouseMode && m_synth)
+        {
+            m_synth->SetHandControl(0.5, 0.0);
         }
     }
 
