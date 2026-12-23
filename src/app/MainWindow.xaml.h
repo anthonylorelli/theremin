@@ -126,6 +126,7 @@ namespace winrt::Theremin::implementation
             winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer const& sender,
             winrt::Windows::Foundation::IInspectable const& args);
 
+        void ClearVideoSurface();
         void UpdateVideoSurface();
         void UpdateHandVisualGroup(
             HandVisualGroup& group,
@@ -141,6 +142,7 @@ namespace winrt::Theremin::implementation
         bool m_uiInitialized = false;
         bool m_populatingCameras = false;
         bool m_loadingModels = false;
+        uint64_t m_cameraUiOpId = 0;
         std::atomic<bool> m_closing{ false };
 
         // Audio & Vision subsystems
