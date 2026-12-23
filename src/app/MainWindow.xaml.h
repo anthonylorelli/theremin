@@ -126,6 +126,7 @@ namespace winrt::Theremin::implementation
             winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer const& sender,
             winrt::Windows::Foundation::IInspectable const& args);
 
+        void ClearVideoSurface();
         void UpdateVideoSurface();
         void UpdateHandVisualGroup(
             HandVisualGroup& group,

@@ -506,6 +506,7 @@ namespace winrt::Theremin::implementation
             strongThis->CameraToggleButton().IsEnabled(true);
             strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
             strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
+            strongThis->ClearVideoSurface();
             const auto err = camera->GetLastError();
             if (!err.empty())
             {
@@ -527,18 +528,15 @@ namespace winrt::Theremin::implementation
             co_return;
         }
 
+        if (camera->IsRunning())
+        {
+            co_return;
+        }
+
         strongThis->CameraToggleButton().IsEnabled(true);
         strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
         strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
-        strongThis->WebcamImage().Source(nullptr);
-
-        {
-            std::lock_guard<std::mutex> lock(strongThis->m_frameMutex);
-            strongThis->m_latestTracking = {};
-            strongThis->m_hasNewVideoFrame = false;
-            strongThis->m_frameWidth = 0;
-            strongThis->m_frameHeight = 0;
-        }
+        strongThis->ClearVideoSurface();
 
         if (static_cast<TrackingModePreference>(strongThis->m_trackingPreference.load()) !=
             TrackingModePreference::MousePractice)
@@ -877,6 +875,35 @@ namespace winrt::Theremin::implementation
         UpdatePointerPracticeControl(e.GetCurrentPoint(HudCanvas()).Position(), false);
     }
 
+    void MainWindow::ClearVideoSurface()
+    {
+        WebcamImage().Source(nullptr);
+        m_videoBitmap = nullptr;
+        m_bitmapW = 0;
+        m_bitmapH = 0;
+
+        const bool mouseMode =
+            static_cast<TrackingModePreference>(m_trackingPreference.load(std::memory_order_relaxed)) ==
+            TrackingModePreference::MousePractice;
+        {
+            std::lock_guard<std::mutex> lock(m_frameMutex);
+            if (!mouseMode)
+            {
+                m_latestTracking = {};
+                m_latestControl = {};
+            }
+            m_hasNewVideoFrame = false;
+            m_frameWidth = 0;
+            m_frameHeight = 0;
+            m_smoothedFps = 0.0;
+            m_lastCameraFrameTime = {};
+        }
+        {
+            std::lock_guard<std::mutex> mapperLock(m_mapperMutex);
+            m_mapper.Reset();
+        }
+    }
+
     void MainWindow::UpdateVideoSurface()
     {
         int w = 0;
@@ -898,6 +925,10 @@ namespace winrt::Theremin::implementation
             m_videoBitmap = WriteableBitmap(w, h);
             m_bitmapW = w;
             m_bitmapH = h;
+            WebcamImage().Source(m_videoBitmap);
+        }
+        else if (WebcamImage().Source() == nullptr)
+        {
             WebcamImage().Source(m_videoBitmap);
         }
 
