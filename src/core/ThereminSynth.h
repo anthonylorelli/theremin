@@ -57,7 +57,7 @@ public:
 
 private:
     struct CombFilter {
-        static constexpr size_t kMaxDelay = 4096;
+        static constexpr size_t kMaxDelay = 8192;
         std::array<float, kMaxDelay> buffer{};
         size_t delaySamples = 1557;
         size_t index = 0;
@@ -71,7 +71,7 @@ private:
     };
 
     struct AllpassFilter {
-        static constexpr size_t kMaxDelay = 1024;
+        static constexpr size_t kMaxDelay = 4096;
         std::array<float, kMaxDelay> buffer{};
         size_t delaySamples = 556;
         size_t index = 0;
@@ -83,7 +83,13 @@ private:
     };
 
     void ConfigureReverbForSampleRate(uint32_t sampleRate) noexcept;
-    float GenerateOscillatorSample(WaveformType waveform, double phase, double detunedPhase, double phaseInc, double gain) noexcept;
+    float GenerateOscillatorSample(
+        WaveformType waveform,
+        double phase,
+        double detunedPhase,
+        double subPhase,
+        double phaseInc,
+        double gain) noexcept;
     static double PolyBlep(double t, double dt) noexcept;
 
     // Control targets (written by UI/vision thread, read by audio thread)
@@ -106,6 +112,7 @@ private:
     uint32_t m_configuredSampleRate = 0;
     double m_phase = 0.0;
     double m_detunedPhase = 0.0;
+    double m_subPhase = 0.0;
     double m_lfoPhase = 0.0;
     double m_smoothedFreqHz = 440.0;
     double m_smoothedGain = 0.0;

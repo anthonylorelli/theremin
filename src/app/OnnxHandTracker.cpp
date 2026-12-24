@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 
 namespace theremin::app {
@@ -151,37 +152,63 @@ bool OnnxHandTracker::TryCreateSession(
 }
 
 bool OnnxHandTracker::LoadModels(const std::filesystem::path& optionalModelsDir) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
 
-    m_palmSession.reset();
-    m_handSession.reset();
-    m_onnxReady.store(false, std::memory_order_release);
-    m_usingDirectML.store(false, std::memory_order_release);
-
+    // Search disk and build/compile ONNX + DirectML sessions without holding m_mutex
+    // so camera frame callbacks and window shutdown never block on disk I/O or shader compile.
     const auto modelsDir = FindModelsDirectory(optionalModelsDir);
     if (modelsDir.empty()) {
-        m_modelStatus = "ONNX models not found in models/ (run scripts\\Download-Models.ps1); using Built-in CV fallback";
+        std::unique_ptr<Ort::Session> oldPalm;
+        std::unique_ptr<Ort::Session> oldHand;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            oldPalm = std::move(m_palmSession);
+            oldHand = std::move(m_handSession);
+            m_onnxReady.store(false, std::memory_order_release);
+            m_usingDirectML.store(false, std::memory_order_release);
+            m_modelStatus = "ONNX models not found in models/ (run scripts\\Download-Models.ps1); using Built-in CV fallback";
+        }
         return false;
     }
 
+    std::unique_ptr<Ort::Session> localPalm;
+    std::unique_ptr<Ort::Session> localHand;
+    ModelIoInfo localPalmIo{};
+    ModelIoInfo localHandIo{};
     bool palmDml = false;
     bool handDml = false;
-    const bool palmOk = TryCreateSession(modelsDir / kPalmModelFilename, 192, true, m_palmSession, m_palmIo, palmDml);
-    const bool handOk = TryCreateSession(modelsDir / kHandModelFilename, 224, true, m_handSession, m_handIo, handDml);
+    const bool palmOk = TryCreateSession(modelsDir / kPalmModelFilename, 192, true, localPalm, localPalmIo, palmDml);
+    const bool handOk = TryCreateSession(modelsDir / kHandModelFilename, 224, true, localHand, localHandIo, handDml);
 
+    std::unique_ptr<Ort::Session> oldPalm;
+    std::unique_ptr<Ort::Session> oldHand;
     if (!palmOk || !handOk) {
-        m_palmSession.reset();
-        m_handSession.reset();
-        m_modelStatus = "Failed to initialize ONNX Runtime sessions; using Built-in CV fallback";
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            oldPalm = std::move(m_palmSession);
+            oldHand = std::move(m_handSession);
+            m_onnxReady.store(false, std::memory_order_release);
+            m_usingDirectML.store(false, std::memory_order_release);
+            m_modelStatus = "Failed to initialize ONNX Runtime sessions; using Built-in CV fallback";
+        }
         return false;
     }
 
     const bool usingDml = (palmDml && handDml);
-    m_onnxReady.store(true, std::memory_order_release);
-    m_usingDirectML.store(usingDml, std::memory_order_release);
-    m_modelStatus = usingDml
-        ? "ONNX Runtime DirectML GPU (MediaPipe 21-pt)"
-        : "ONNX Runtime CPU (MediaPipe 21-pt)";
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        oldPalm = std::move(m_palmSession);
+        oldHand = std::move(m_handSession);
+        m_palmSession = std::move(localPalm);
+        m_handSession = std::move(localHand);
+        m_palmIo = std::move(localPalmIo);
+        m_handIo = std::move(localHandIo);
+        m_onnxReady.store(true, std::memory_order_release);
+        m_usingDirectML.store(usingDml, std::memory_order_release);
+        m_modelStatus = usingDml
+            ? "ONNX Runtime DirectML GPU (MediaPipe 21-pt)"
+            : "ONNX Runtime CPU (MediaPipe 21-pt)";
+    }
     return true;
 }
 
@@ -218,6 +245,12 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
         const int palmSize = m_palmIo.inputWidth;
         const LetterboxMeta letterbox = PreprocessBgraToPalmTensor(
             mirroredBgra, width, height, strideBytes, palmSize, m_palmIo.layout, m_palmInputBuffer);
+        if (m_palmInputBuffer.empty()) {
+            result.statusText = "ONNX palm preprocessing skipped (invalid frame or model input size)";
+            const auto end = std::chrono::steady_clock::now();
+            result.inferenceMs = std::chrono::duration<double, std::milli>(end - start).count();
+            return result;
+        }
 
         std::array<int64_t, 4> palmInputShape = (m_palmIo.layout == TensorLayout::NHWC)
             ? std::array<int64_t, 4>{1, palmSize, palmSize, 3}
@@ -244,17 +277,35 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
             palmOutNames.data(),
             palmOutNames.size());
 
-        // Identify regressors [1, 2016, 18] and scores [1, 2016, 1] by tensor shape
+        // Identify float32 regressors [1, 2016, 18] and scores [1, 2016, 1] with exact size validation
         const float* regressors = nullptr;
         const float* scores = nullptr;
         for (const auto& outVal : palmOutputs) {
-            const auto shape = outVal.GetTensorTypeAndShapeInfo().GetShape();
-            const size_t total = outVal.GetTensorTypeAndShapeInfo().GetElementCount();
-            if (total == m_palmAnchors.size() * 18 || (!shape.empty() && shape.back() == 18)) {
+            if (!outVal.IsTensor()) {
+                continue;
+            }
+            const auto typeInfo = outVal.GetTensorTypeAndShapeInfo();
+            if (typeInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                continue;
+            }
+            const auto shape = typeInfo.GetShape();
+            const size_t total = typeInfo.GetElementCount();
+            if (regressors == nullptr &&
+                total == m_palmAnchors.size() * 18 &&
+                (shape.empty() || shape.back() == 18)) {
                 regressors = outVal.GetTensorData<float>();
-            } else if (total == m_palmAnchors.size() || (!shape.empty() && shape.back() == 1)) {
+            } else if (scores == nullptr &&
+                       total == m_palmAnchors.size() &&
+                       (shape.empty() || shape.back() == 1)) {
                 scores = outVal.GetTensorData<float>();
             }
+        }
+
+        if (regressors == nullptr || scores == nullptr) {
+            result.statusText = "ONNX palm model output mismatch (expected float32 2016-anchor MediaPipe tensors)";
+            const auto end = std::chrono::steady_clock::now();
+            result.inferenceMs = std::chrono::duration<double, std::milli>(end - start).count();
+            return result;
         }
 
         const auto palms = DecodeMediaPipePalms(regressors, scores, m_palmAnchors, letterbox, 0.52f, 0.30f, 2);
@@ -279,6 +330,9 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
             const HandCropTransform crop = ComputeHandCropFromPalm(palm, handSize);
             WarpHandCropToTensor(
                 mirroredBgra, width, height, strideBytes, crop, m_handIo.layout, m_handInputBuffer);
+            if (m_handInputBuffer.empty()) {
+                continue;
+            }
 
             Ort::Value handInputTensor = Ort::Value::CreateTensor<float>(
                 m_cpuMemInfo,
@@ -306,7 +360,14 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
                 int count63 = 0;
                 int count1 = 0;
                 for (const auto& outVal : handOutputs) {
-                    const size_t elems = outVal.GetTensorTypeAndShapeInfo().GetElementCount();
+                    if (!outVal.IsTensor()) {
+                        continue;
+                    }
+                    const auto typeInfo = outVal.GetTensorTypeAndShapeInfo();
+                    if (typeInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                        continue;
+                    }
+                    const size_t elems = typeInfo.GetElementCount();
                     if (elems == 63) {
                         if (count63 == 0) {
                             lm63 = outVal.GetTensorData<float>();
@@ -323,9 +384,12 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
                     }
                 }
 
-                if (lm63 != nullptr && presenceScore >= 0.45f) {
-                    hands.push_back(DecodeMediaPipeHandLandmarks(
-                        lm63, presenceScore, handednessScore, crop, width, height));
+                if (lm63 != nullptr && std::isfinite(presenceScore) && presenceScore >= 0.45f) {
+                    HandDetection decoded = DecodeMediaPipeHandLandmarks(
+                        lm63, presenceScore, handednessScore, crop, width, height);
+                    if (decoded.detected) {
+                        hands.push_back(std::move(decoded));
+                    }
                 }
             }
         }
@@ -333,6 +397,8 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
         AssignHandsToThereminSlots(hands, result.volumeHand, result.pitchHand);
     } catch (const Ort::Exception& ex) {
         result.statusText = std::string("ONNX inference error: ") + ex.what();
+    } catch (const std::exception& ex) {
+        result.statusText = std::string("ONNX pipeline error: ") + ex.what();
     }
 
     const auto end = std::chrono::steady_clock::now();

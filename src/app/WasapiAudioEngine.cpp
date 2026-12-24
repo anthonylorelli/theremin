@@ -53,6 +53,80 @@ std::wstring FormatHResult(const wchar_t* context, HRESULT hr) {
     return buf;
 }
 
+/// Receives Windows default playback endpoint change notifications so switching output devices
+/// (e.g. Speakers -> USB Headphones) seamlessly reroutes audio without restarting the app.
+class DefaultDeviceNotificationClient final : public IMMNotificationClient {
+public:
+    explicit DefaultDeviceNotificationClient(HANDLE deviceChangedEvent) noexcept
+        : m_deviceChangedEvent(deviceChangedEvent) {}
+
+    void DetachEvent() noexcept {
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        m_deviceChangedEvent = nullptr;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override {
+        if (ppvObject == nullptr) {
+            return E_POINTER;
+        }
+        if (IsEqualGUID(riid, __uuidof(IUnknown)) || IsEqualGUID(riid, __uuidof(IMMNotificationClient))) {
+            *ppvObject = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+        return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const ULONG count = static_cast<ULONG>(m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        if (count == 0) {
+            delete this;
+        }
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD /*dwNewState*/) noexcept override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) noexcept override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) noexcept override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(
+        EDataFlow flow,
+        ERole role,
+        LPCWSTR /*pwstrDefaultDeviceId*/) noexcept override {
+        if (flow == eRender && role == eConsole) {
+            std::lock_guard<std::mutex> lock(m_eventMutex);
+            if (m_deviceChangedEvent != nullptr) {
+                ::SetEvent(m_deviceChangedEvent);
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY /*key*/) noexcept override {
+        return S_OK;
+    }
+
+private:
+    ~DefaultDeviceNotificationClient() = default;
+
+    std::atomic<ULONG> m_refCount{ 1 };
+    std::mutex m_eventMutex;
+    HANDLE m_deviceChangedEvent = nullptr;
+};
+
 } // namespace
 
 WasapiAudioEngine::WasapiAudioEngine(std::shared_ptr<theremin::core::ThereminSynth> synth)
@@ -115,9 +189,10 @@ bool WasapiAudioEngine::Start(std::wstring& outError) {
     }
 
     if (!initOk) {
+        // Keep the background render thread alive so plugging in a playback device later
+        // automatically restores audio without requiring an app restart.
         outError = initErr.empty() ? L"Audio engine initialization failed." : initErr;
         SetLastError(outError);
-        Stop();
         return false;
     }
 
@@ -143,7 +218,11 @@ void WasapiAudioEngine::Stop() {
     m_running.store(false, std::memory_order_release);
 }
 
-WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notifyInit, std::wstring& outError) {
+WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(
+    bool notifyInit,
+    void* enumeratorPtr,
+    void* deviceChangedEvent,
+    std::wstring& outError) {
     auto signalInit = [&](bool ok, std::wstring msg) {
         if (!notifyInit) {
             return;
@@ -163,16 +242,25 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notify
         return SessionOutcome::Stopped;
     }
 
-    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = ::CoCreateInstance(
-        __uuidof(MMDeviceEnumerator),
-        nullptr,
-        CLSCTX_ALL,
-        IID_PPV_ARGS(enumerator.put()));
-    if (FAILED(hr)) {
-        outError = FormatHResult(L"CoCreateInstance(MMDeviceEnumerator) failed", hr);
-        signalInit(false, outError);
-        return SessionOutcome::Failed;
+    if (deviceChangedEvent != nullptr) {
+        ::ResetEvent(static_cast<HANDLE>(deviceChangedEvent));
+    }
+
+    winrt::com_ptr<IMMDeviceEnumerator> localEnumerator;
+    IMMDeviceEnumerator* enumerator = static_cast<IMMDeviceEnumerator*>(enumeratorPtr);
+    HRESULT hr = S_OK;
+    if (enumerator == nullptr) {
+        hr = ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(localEnumerator.put()));
+        if (FAILED(hr)) {
+            outError = FormatHResult(L"CoCreateInstance(MMDeviceEnumerator) failed", hr);
+            signalInit(false, outError);
+            return SessionOutcome::Failed;
+        }
+        enumerator = localEnumerator.get();
     }
 
     winrt::com_ptr<IMMDevice> device;
@@ -201,9 +289,9 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notify
 
     const bool useFloat = IsIeeeFloatFormat(mixFormat);
     const bool usePcm16 = !useFloat && IsPcm16Format(mixFormat);
-    if (!useFloat && !usePcm16) {
+    if ((!useFloat && !usePcm16) || mixFormat->nChannels < 1 || mixFormat->nSamplesPerSec == 0) {
         ::CoTaskMemFree(mixFormat);
-        outError = L"Unsupported WASAPI mix format (expected 32-bit float or 16-bit PCM).";
+        outError = L"Unsupported WASAPI mix format (expected >= 1 channel, 32-bit float or 16-bit PCM).";
         signalInit(false, outError);
         return SessionOutcome::Failed;
     }
@@ -229,14 +317,18 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notify
         mixFormat,
         nullptr);
     if (FAILED(hr)) {
-        // Retry with duration = 0 to let WASAPI choose its optimal aligned shared-mode buffer
-        hr = audioClient->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            0,
-            0,
-            mixFormat,
-            nullptr);
+        // Per WASAPI specification, re-activate a fresh IAudioClient before retrying Initialize
+        audioClient = nullptr;
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, audioClient.put_void());
+        if (SUCCEEDED(hr)) {
+            hr = audioClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                0,
+                0,
+                mixFormat,
+                nullptr);
+        }
     }
     ::CoTaskMemFree(mixFormat);
     mixFormat = nullptr;
@@ -311,13 +403,22 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(bool notify
     m_running.store(true, std::memory_order_release);
     signalInit(true, L"");
 
-    HANDLE waitHandles[2] = { static_cast<HANDLE>(m_stopEvent), bufferReadyEvent };
+    HANDLE waitHandles[3] = {
+        static_cast<HANDLE>(m_stopEvent),
+        bufferReadyEvent,
+        static_cast<HANDLE>(deviceChangedEvent)
+    };
+    const DWORD waitCount = (deviceChangedEvent != nullptr) ? 3u : 2u;
     SessionOutcome outcome = SessionOutcome::Stopped;
 
     while (!m_stopRequested.load(std::memory_order_acquire)) {
-        const DWORD waitRes = ::WaitForMultipleObjects(2, waitHandles, FALSE, 250);
+        const DWORD waitRes = ::WaitForMultipleObjects(waitCount, waitHandles, FALSE, 250);
         if (waitRes == WAIT_OBJECT_0) {
             outcome = SessionOutcome::Stopped;
+            break;
+        }
+        if (waitCount == 3u && waitRes == WAIT_OBJECT_0 + 2) {
+            outcome = SessionOutcome::DeviceInvalidated;
             break;
         }
         if (waitRes != WAIT_OBJECT_0 + 1) {
@@ -423,31 +524,68 @@ void WasapiAudioEngine::RenderThreadProc() {
     const HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitCom = SUCCEEDED(comHr);
 
+    HANDLE deviceChangedEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
+    winrt::com_ptr<DefaultDeviceNotificationClient> notificationClient;
+    bool callbackRegistered = false;
+
+    if (deviceChangedEvent != nullptr) {
+        const HRESULT enumHr = ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(enumerator.put()));
+        if (SUCCEEDED(enumHr) && enumerator) {
+            notificationClient.attach(new DefaultDeviceNotificationClient(deviceChangedEvent));
+            if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(notificationClient.get()))) {
+                callbackRegistered = true;
+            }
+        }
+    }
+
     bool isInitial = true;
     while (!m_stopRequested.load(std::memory_order_acquire)) {
         std::wstring sessionErr;
-        const SessionOutcome outcome = RunAudioSession(isInitial, sessionErr);
-        const bool wasInitial = isInitial;
+        const SessionOutcome outcome = RunAudioSession(
+            isInitial,
+            enumerator.get(),
+            deviceChangedEvent,
+            sessionErr);
         isInitial = false;
 
         if (outcome == SessionOutcome::Stopped || m_stopRequested.load(std::memory_order_acquire)) {
             break;
         }
 
-        if (wasInitial && outcome == SessionOutcome::Failed) {
-            SetLastError(sessionErr);
-            break;
-        }
-
-        // Audio device was disconnected/switched (or reconnect attempt failed): wait briefly and retry
+        // Audio device was disconnected/switched (or no output device ready yet): wait and retry
         SetLastError(outcome == SessionOutcome::DeviceInvalidated
             ? L"Audio device changed — reconnecting..."
             : (sessionErr.empty() ? L"Audio output disconnected — retrying..." : sessionErr));
 
         const DWORD delayMs = (outcome == SessionOutcome::DeviceInvalidated) ? 250 : 1000;
-        if (::WaitForSingleObject(static_cast<HANDLE>(m_stopEvent), delayMs) == WAIT_OBJECT_0) {
-            break;
+        if (deviceChangedEvent != nullptr) {
+            HANDLE retryHandles[2] = { static_cast<HANDLE>(m_stopEvent), deviceChangedEvent };
+            const DWORD waitRes = ::WaitForMultipleObjects(2, retryHandles, FALSE, delayMs);
+            if (waitRes == WAIT_OBJECT_0) {
+                break;
+            }
+        } else {
+            if (::WaitForSingleObject(static_cast<HANDLE>(m_stopEvent), delayMs) == WAIT_OBJECT_0) {
+                break;
+            }
         }
+    }
+
+    if (notificationClient) {
+        notificationClient->DetachEvent();
+        if (callbackRegistered && enumerator) {
+            enumerator->UnregisterEndpointNotificationCallback(notificationClient.get());
+        }
+        notificationClient = nullptr;
+    }
+    enumerator = nullptr;
+    if (deviceChangedEvent != nullptr) {
+        ::CloseHandle(deviceChangedEvent);
     }
 
     m_running.store(false, std::memory_order_release);

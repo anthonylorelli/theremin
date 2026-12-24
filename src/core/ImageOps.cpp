@@ -130,12 +130,15 @@ LetterboxMeta PreprocessBgraToPalmTensor(
     meta.dstWidth = targetSize;
     meta.dstHeight = targetSize;
 
-    const size_t totalFloats = static_cast<size_t>(targetSize) * static_cast<size_t>(targetSize) * 3;
-    outTensor.assign(totalFloats, 0.0f);
-
-    if (bgra == nullptr || width <= 0 || height <= 0 || targetSize <= 0) {
+    constexpr int kMaxTensorDim = 4096;
+    if (bgra == nullptr || width <= 0 || height <= 0 || targetSize <= 0 ||
+        targetSize > kMaxTensorDim || strideBytes < width * 4) {
+        outTensor.clear();
         return meta;
     }
+
+    const size_t totalFloats = static_cast<size_t>(targetSize) * static_cast<size_t>(targetSize) * 3;
+    outTensor.assign(totalFloats, 0.0f);
 
     const float ratioX = static_cast<float>(targetSize) / static_cast<float>(width);
     const float ratioY = static_cast<float>(targetSize) / static_cast<float>(height);
@@ -190,7 +193,9 @@ std::vector<PalmDetection> DecodeMediaPipePalms(
     float nmsThreshold,
     int maxPalms) {
     std::vector<PalmDetection> candidates;
-    if (regressors == nullptr || rawScores == nullptr || anchors.empty()) {
+    if (regressors == nullptr || rawScores == nullptr || anchors.empty() ||
+        meta.dstWidth <= 0 || meta.dstHeight <= 0 ||
+        !std::isfinite(meta.scale) || !std::isfinite(meta.padLeftOrig) || !std::isfinite(meta.padTopOrig)) {
         return candidates;
     }
 
@@ -198,12 +203,26 @@ std::vector<PalmDetection> DecodeMediaPipePalms(
     const float invInputH = 1.0f / static_cast<float>(meta.dstHeight);
 
     for (size_t i = 0; i < anchors.size(); ++i) {
+        if (!std::isfinite(rawScores[i])) {
+            continue;
+        }
         const float score = Sigmoid(rawScores[i]);
-        if (score < scoreThreshold) {
+        if (!std::isfinite(score) || score < scoreThreshold) {
             continue;
         }
 
         const float* reg = regressors + i * 18;
+        bool finiteReg = true;
+        for (int r = 0; r < 18; ++r) {
+            if (!std::isfinite(reg[r])) {
+                finiteReg = false;
+                break;
+            }
+        }
+        if (!finiteReg) {
+            continue;
+        }
+
         const float cx = reg[0] * invInputW + anchors[i].x;
         const float cy = reg[1] * invInputH + anchors[i].y;
         const float bw = reg[2] * invInputW;
@@ -292,6 +311,9 @@ HandCropTransform ComputeHandCropFromPalm(const PalmDetection& palm, int inputSi
 }
 
 Point2f InverseProjectHandPoint(const HandCropTransform& t, float u, float v) noexcept {
+    if (t.inputSize <= 0 || !std::isfinite(u) || !std::isfinite(v) || !std::isfinite(t.sideLen)) {
+        return {0.0f, 0.0f};
+    }
     const float halfIn = static_cast<float>(t.inputSize) * 0.5f;
     const float scale = t.sideLen / static_cast<float>(t.inputSize);
     const float rx = t.rotCenterX + (u - halfIn) * scale;
@@ -312,12 +334,16 @@ void WarpHandCropToTensor(
     const HandCropTransform& transform,
     TensorLayout layout,
     std::vector<float>& outTensor) {
+    constexpr int kMaxTensorDim = 4096;
     const int n = transform.inputSize;
-    const size_t planeSize = static_cast<size_t>(n) * static_cast<size_t>(n);
-    outTensor.assign(planeSize * 3, 0.0f);
-    if (bgra == nullptr || width <= 0 || height <= 0 || n <= 0) {
+    if (bgra == nullptr || width <= 0 || height <= 0 || n <= 0 ||
+        n > kMaxTensorDim || strideBytes < width * 4) {
+        outTensor.clear();
         return;
     }
+
+    const size_t planeSize = static_cast<size_t>(n) * static_cast<size_t>(n);
+    outTensor.assign(planeSize * 3, 0.0f);
 
     for (int v = 0; v < n; ++v) {
         const float vf = static_cast<float>(v) + 0.5f;
@@ -350,7 +376,9 @@ HandDetection DecodeMediaPipeHandLandmarks(
     int imageWidth,
     int imageHeight) noexcept {
     HandDetection hand;
-    if (landmarks63 == nullptr || imageWidth <= 0 || imageHeight <= 0) {
+    if (landmarks63 == nullptr || imageWidth <= 0 || imageHeight <= 0 ||
+        transform.inputSize <= 0 || !std::isfinite(transform.sideLen) ||
+        !std::isfinite(presenceScore)) {
         return hand;
     }
 
@@ -363,7 +391,13 @@ HandDetection DecodeMediaPipeHandLandmarks(
         const float u = landmarks63[i * 3 + 0];
         const float v = landmarks63[i * 3 + 1];
         const float z = landmarks63[i * 3 + 2];
+        if (!std::isfinite(u) || !std::isfinite(v) || !std::isfinite(z)) {
+            return HandDetection{};
+        }
         const Point2f orig = InverseProjectHandPoint(transform, u, v);
+        if (!std::isfinite(orig.x) || !std::isfinite(orig.y)) {
+            return HandDetection{};
+        }
 
         const float nx = ClampF(orig.x * invW, 0.0f, 1.0f);
         const float ny = ClampF(orig.y * invH, 0.0f, 1.0f);
@@ -377,8 +411,8 @@ HandDetection DecodeMediaPipeHandLandmarks(
 
     hand.detected = true;
     hand.hasSkeleton = true;
-    hand.confidence = presenceScore;
-    hand.handednessScore = handednessScore;
+    hand.confidence = ClampF(presenceScore, 0.0f, 1.0f);
+    hand.handednessScore = ClampF(std::isfinite(handednessScore) ? handednessScore : 0.5f, 0.0f, 1.0f);
     hand.boundingBox = {minX, minY, maxX, maxY};
     hand.controlPoint = HandThereminMapper::ComputeControlPointFromLandmarks(hand.landmarks);
     return hand;

@@ -99,7 +99,7 @@ namespace winrt::Theremin::implementation
             m_lastAudioRunning = false;
             m_lastAudioSampleRate = m_audioEngine->GetSampleRate();
             m_lastAudioError = audioErr;
-            SampleRateText().Text(L"WASAPI Error");
+            SampleRateText().Text(L"WASAPI Waiting...");
             AudioLedDot().Fill(m_audioDisconnectedBrush);
             StageStatusText().Text(audioErr.c_str());
         }
@@ -362,11 +362,31 @@ namespace winrt::Theremin::implementation
     winrt::fire_and_forget MainWindow::RefreshCameraListAsync()
     {
         auto weakThis = get_weak();
-        auto devices = co_await theremin::app::CameraCaptureService::EnumerateCamerasAsync();
+        winrt::Windows::Devices::Enumeration::DeviceInformationCollection devices{ nullptr };
+        winrt::hstring enumError;
+        try
+        {
+            devices = co_await theremin::app::CameraCaptureService::EnumerateCamerasAsync();
+        }
+        catch (winrt::hresult_error const& ex)
+        {
+            enumError = L"Webcam enumeration failed: " + ex.message();
+        }
+        catch (...)
+        {
+            enumError = L"Unexpected error while enumerating webcams.";
+        }
 
         auto strongThis = weakThis.get();
         if (!strongThis || strongThis->m_closing.load(std::memory_order_acquire))
         {
+            co_return;
+        }
+
+        if (devices == nullptr)
+        {
+            strongThis->m_initialCameraAutoStartPending = false;
+            strongThis->StageStatusText().Text(enumError);
             co_return;
         }
 
@@ -403,30 +423,45 @@ namespace winrt::Theremin::implementation
             if (!strongThis->m_cameraDeviceIds.empty())
             {
                 strongThis->CameraComboBox().SelectedIndex(restoredIndex);
-                strongThis->CameraToggleButton().IsEnabled(true);
+                if (!strongThis->m_cameraTransitionInProgress)
+                {
+                    strongThis->CameraToggleButton().IsEnabled(true);
+                }
             }
             else
             {
                 strongThis->CameraComboBox().PlaceholderText(L"No webcam detected — use Mouse Practice");
-                strongThis->CameraToggleButton().IsEnabled(false);
+                if (!strongThis->m_cameraTransitionInProgress)
+                {
+                    strongThis->CameraToggleButton().IsEnabled(false);
+                }
             }
         }
 
+        const bool shouldAutoStart = strongThis->m_initialCameraAutoStartPending;
+        strongThis->m_initialCameraAutoStartPending = false;
+
         if (!strongThis->m_cameraDeviceIds.empty())
         {
-            // Automatically start the selected webcam on initial launch if not already running or in Mouse mode
-            if (!strongThis->m_camera->IsRunning() &&
+            // Automatically start the selected webcam once on initial launch if not already running or in Mouse mode
+            if (shouldAutoStart &&
+                !strongThis->m_cameraTransitionInProgress &&
+                !strongThis->m_camera->IsRunning() &&
                 static_cast<TrackingModePreference>(strongThis->m_trackingPreference.load()) !=
                     TrackingModePreference::MousePractice)
             {
                 strongThis->StartSelectedCameraAsync();
             }
         }
-        else
+        else if (shouldAutoStart)
         {
             strongThis->TrackingModeComboBox().SelectedIndex(3); // Switch to Mouse Practice
             strongThis->StageStatusText().Text(
                 L"No webcam found — switched to Mouse Practice mode (click & drag on playfield)");
+        }
+        else
+        {
+            strongThis->StageStatusText().Text(L"No webcam detected — connect a camera or use Mouse Practice");
         }
     }
 
@@ -467,6 +502,8 @@ namespace winrt::Theremin::implementation
         auto weakThis = get_weak();
         auto camera = m_camera;
         const uint64_t opId = ++m_cameraUiOpId;
+        m_initialCameraAutoStartPending = false;
+        m_cameraTransitionInProgress = true;
         const int idx = CameraComboBox().SelectedIndex();
         winrt::hstring deviceId;
         if (idx >= 0 && static_cast<size_t>(idx) < m_cameraDeviceIds.size())
@@ -496,6 +533,7 @@ namespace winrt::Theremin::implementation
             co_return;
         }
 
+        strongThis->m_cameraTransitionInProgress = false;
         if (started)
         {
             strongThis->CameraToggleButton().IsEnabled(true);
@@ -506,7 +544,7 @@ namespace winrt::Theremin::implementation
         }
         else
         {
-            strongThis->CameraToggleButton().IsEnabled(true);
+            strongThis->CameraToggleButton().IsEnabled(!strongThis->m_cameraDeviceIds.empty());
             strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
             strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
             strongThis->ClearVideoSurface();
@@ -523,6 +561,8 @@ namespace winrt::Theremin::implementation
         auto weakThis = get_weak();
         auto camera = m_camera;
         const uint64_t opId = ++m_cameraUiOpId;
+        m_initialCameraAutoStartPending = false;
+        m_cameraTransitionInProgress = true;
         CameraToggleButton().IsEnabled(false);
         co_await camera->StopAsync();
 
@@ -534,7 +574,8 @@ namespace winrt::Theremin::implementation
             co_return;
         }
 
-        strongThis->CameraToggleButton().IsEnabled(true);
+        strongThis->m_cameraTransitionInProgress = false;
+        strongThis->CameraToggleButton().IsEnabled(!strongThis->m_cameraDeviceIds.empty());
         strongThis->CameraToggleButton().Content(winrt::box_value(L"Start Webcam"));
         strongThis->PracticeHintPanel().Visibility(Visibility::Visible);
         strongThis->ClearVideoSurface();
@@ -547,7 +588,11 @@ namespace winrt::Theremin::implementation
         int height,
         int strideBytes)
     {
-        if (m_closing.load(std::memory_order_acquire) || mirroredBgra == nullptr || width <= 0 || height <= 0)
+        if (m_closing.load(std::memory_order_acquire) ||
+            mirroredBgra == nullptr ||
+            width <= 0 ||
+            height <= 0 ||
+            strideBytes < width * 4)
         {
             return;
         }
@@ -575,8 +620,13 @@ namespace winrt::Theremin::implementation
                 std::lock_guard<std::mutex> mapperLock(m_mapperMutex);
                 control = m_mapper.Update(tracking, dtSec);
             }
-            // Update synthesizer directly from camera thread for minimum audio latency
-            m_synth->SetHandControl(control.normalizedPitch, control.normalizedVolume);
+            // Re-check preference so an in-flight frame cannot override a fresh switch to MousePractice
+            if (static_cast<TrackingModePreference>(m_trackingPreference.load(std::memory_order_relaxed)) !=
+                TrackingModePreference::MousePractice)
+            {
+                // Update synthesizer directly from camera thread for minimum audio latency
+                m_synth->SetHandControl(control.normalizedPitch, control.normalizedVolume);
+            }
         }
 
         std::lock_guard<std::mutex> lock(m_frameMutex);
@@ -600,7 +650,9 @@ namespace winrt::Theremin::implementation
         m_frameHeight = height;
         m_hasNewVideoFrame = true;
 
-        if (pref != TrackingModePreference::MousePractice)
+        if (pref != TrackingModePreference::MousePractice &&
+            static_cast<TrackingModePreference>(m_trackingPreference.load(std::memory_order_relaxed)) !=
+                TrackingModePreference::MousePractice)
         {
             m_latestTracking = std::move(tracking);
             m_latestControl = control;
@@ -640,6 +692,19 @@ namespace winrt::Theremin::implementation
 
         if (mouseMode)
         {
+            // Clear stale webcam hand overlays and silence audio until pointer press
+            m_pointerActive = false;
+            {
+                std::lock_guard<std::mutex> frameLock(m_frameMutex);
+                m_latestTracking = {};
+                m_latestTracking.activeBackend = TrackingBackend::MouseVirtual;
+                m_latestTracking.statusText = "Mouse / Touch Practice";
+                m_latestControl.normalizedVolume = 0.0;
+                m_latestControl.pitchHandActive = false;
+                m_latestControl.volumeHandActive = false;
+            }
+            m_synth->SetHandControl(0.5, 0.0);
+
             StageStatusText().Text(
                 L"Mouse Practice active — hold left mouse button & move across the playfield to play");
             if (!m_camera->IsRunning())
@@ -955,7 +1020,7 @@ namespace winrt::Theremin::implementation
         double drawW,
         double drawH)
     {
-        if (!hand.detected)
+        auto collapseGroup = [&]()
         {
             group.bbox.Visibility(Visibility::Collapsed);
             group.reticleOuter.Visibility(Visibility::Collapsed);
@@ -968,11 +1033,19 @@ namespace winrt::Theremin::implementation
             {
                 joint.Visibility(Visibility::Collapsed);
             }
+        };
+
+        if (!hand.detected ||
+            !std::isfinite(originX) || !std::isfinite(originY) ||
+            !std::isfinite(drawW) || !std::isfinite(drawH) ||
+            !std::isfinite(hand.controlPoint.x) || !std::isfinite(hand.controlPoint.y))
+        {
+            collapseGroup();
             return;
         }
 
-        const double cx = originX + static_cast<double>(hand.controlPoint.x) * drawW;
-        const double cy = originY + static_cast<double>(hand.controlPoint.y) * drawH;
+        const double cx = originX + static_cast<double>(ClampF(hand.controlPoint.x, 0.0f, 1.0f)) * drawW;
+        const double cy = originY + static_cast<double>(ClampF(hand.controlPoint.y, 0.0f, 1.0f)) * drawH;
 
         group.reticleOuter.Visibility(Visibility::Visible);
         Canvas::SetLeft(group.reticleOuter, cx - 17.0);
@@ -982,12 +1055,16 @@ namespace winrt::Theremin::implementation
         Canvas::SetLeft(group.reticleCore, cx - 5.0);
         Canvas::SetTop(group.reticleCore, cy - 5.0);
 
-        if (hand.boundingBox.Width() > 0.01f && hand.boundingBox.Height() > 0.01f)
+        const float boxW = hand.boundingBox.Width();
+        const float boxH = hand.boundingBox.Height();
+        if (std::isfinite(hand.boundingBox.x1) && std::isfinite(hand.boundingBox.y1) &&
+            std::isfinite(boxW) && std::isfinite(boxH) &&
+            boxW > 0.01f && boxH > 0.01f)
         {
-            const double bx = originX + static_cast<double>(hand.boundingBox.x1) * drawW;
-            const double by = originY + static_cast<double>(hand.boundingBox.y1) * drawH;
-            const double bw = static_cast<double>(hand.boundingBox.Width()) * drawW;
-            const double bh = static_cast<double>(hand.boundingBox.Height()) * drawH;
+            const double bx = originX + static_cast<double>(ClampF(hand.boundingBox.x1, 0.0f, 1.0f)) * drawW;
+            const double by = originY + static_cast<double>(ClampF(hand.boundingBox.y1, 0.0f, 1.0f)) * drawH;
+            const double bw = static_cast<double>(ClampF(boxW, 0.0f, 1.0f)) * drawW;
+            const double bh = static_cast<double>(ClampF(boxH, 0.0f, 1.0f)) * drawH;
             group.bbox.Width(bw);
             group.bbox.Height(bh);
             Canvas::SetLeft(group.bbox, bx);
@@ -1008,19 +1085,34 @@ namespace winrt::Theremin::implementation
                 const auto [a, b] = kHandSkeletonEdges[i];
                 const auto& pa = hand.landmarks[static_cast<size_t>(a)];
                 const auto& pb = hand.landmarks[static_cast<size_t>(b)];
-                group.bones[i].X1(originX + static_cast<double>(pa.x) * drawW);
-                group.bones[i].Y1(originY + static_cast<double>(pa.y) * drawH);
-                group.bones[i].X2(originX + static_cast<double>(pb.x) * drawW);
-                group.bones[i].Y2(originY + static_cast<double>(pb.y) * drawH);
-                group.bones[i].Visibility(Visibility::Visible);
+                if (std::isfinite(pa.x) && std::isfinite(pa.y) &&
+                    std::isfinite(pb.x) && std::isfinite(pb.y))
+                {
+                    group.bones[i].X1(originX + static_cast<double>(ClampF(pa.x, 0.0f, 1.0f)) * drawW);
+                    group.bones[i].Y1(originY + static_cast<double>(ClampF(pa.y, 0.0f, 1.0f)) * drawH);
+                    group.bones[i].X2(originX + static_cast<double>(ClampF(pb.x, 0.0f, 1.0f)) * drawW);
+                    group.bones[i].Y2(originY + static_cast<double>(ClampF(pb.y, 0.0f, 1.0f)) * drawH);
+                    group.bones[i].Visibility(Visibility::Visible);
+                }
+                else
+                {
+                    group.bones[i].Visibility(Visibility::Collapsed);
+                }
             }
 
             for (size_t i = 0; i < hand.landmarks.size(); ++i)
             {
                 const auto& pt = hand.landmarks[i];
-                Canvas::SetLeft(group.joints[i], originX + static_cast<double>(pt.x) * drawW - 3.0);
-                Canvas::SetTop(group.joints[i],  originY + static_cast<double>(pt.y) * drawH - 3.0);
-                group.joints[i].Visibility(Visibility::Visible);
+                if (std::isfinite(pt.x) && std::isfinite(pt.y))
+                {
+                    Canvas::SetLeft(group.joints[i], originX + static_cast<double>(ClampF(pt.x, 0.0f, 1.0f)) * drawW - 3.0);
+                    Canvas::SetTop(group.joints[i],  originY + static_cast<double>(ClampF(pt.y, 0.0f, 1.0f)) * drawH - 3.0);
+                    group.joints[i].Visibility(Visibility::Visible);
+                }
+                else
+                {
+                    group.joints[i].Visibility(Visibility::Collapsed);
+                }
             }
         }
         else
@@ -1060,7 +1152,8 @@ namespace winrt::Theremin::implementation
         for (size_t i = 0; i < ThereminSynth::kOscilloscopeSamples; ++i)
         {
             const float x = static_cast<float>(static_cast<double>(i) * stepX);
-            const float y = static_cast<float>(midY - static_cast<double>(m_scopeScratch[i]) * ampScale);
+            const float sample = ClampF(m_scopeScratch[i], -1.0f, 1.0f);
+            const float y = static_cast<float>(midY - static_cast<double>(sample) * ampScale);
             pts.SetAt(static_cast<uint32_t>(i), Point{ x, y });
         }
     }
@@ -1079,6 +1172,7 @@ namespace winrt::Theremin::implementation
                 audioSr != m_lastAudioSampleRate ||
                 audioErr != m_lastAudioError)
             {
+                const bool recoveredFromDisconnected = (!m_lastAudioRunning && audioRunning);
                 m_lastAudioRunning = audioRunning;
                 m_lastAudioSampleRate = audioSr;
                 m_lastAudioError = audioErr;
@@ -1091,6 +1185,10 @@ namespace winrt::Theremin::implementation
                     if (!m_synth->IsMuted())
                     {
                         AudioLedDot().Fill(m_audioLiveBrush);
+                    }
+                    if (recoveredFromDisconnected)
+                    {
+                        StageStatusText().Text(L"Audio output connected");
                     }
                 }
                 else
@@ -1124,14 +1222,16 @@ namespace winrt::Theremin::implementation
             fps = m_smoothedFps;
         }
 
-        // Compute exact displayed sub-rectangle of the Uniform-scaled webcam image so hand landmarks align 1:1
+        // Compute displayed coordinate space: full HudCanvas for MousePractice, or exact
+        // Uniform-scaled webcam sub-rectangle so camera hand landmarks align 1:1 with the video.
         const double canvasW = HudCanvas().ActualWidth();
         const double canvasH = HudCanvas().ActualHeight();
         double originX = 0.0;
         double originY = 0.0;
         double drawW = canvasW;
         double drawH = canvasH;
-        if (imgW > 0 && imgH > 0 && canvasW > 1.0 && canvasH > 1.0)
+        const bool isMouseVirtual = (tracking.activeBackend == TrackingBackend::MouseVirtual);
+        if (!isMouseVirtual && imgW > 0 && imgH > 0 && canvasW > 1.0 && canvasH > 1.0)
         {
             const double scale = (std::min)(
                 canvasW / static_cast<double>(imgW),
@@ -1146,52 +1246,59 @@ namespace winrt::Theremin::implementation
         UpdateHandVisualGroup(m_pitchHandVisuals,  tracking.pitchHand,  originX, originY, drawW, drawH);
 
         // Animate Pitch Antenna and Volume Loop electromagnetic field halos
+        const double normPitch = Clamp(control.normalizedPitch, 0.0, 1.0);
+        const double normVolume = Clamp(control.normalizedVolume, 0.0, 1.0);
         if (canvasW > 40.0 && canvasH > 40.0)
         {
-            const double pitchHaloRadius = 26.0 + control.normalizedPitch * 68.0;
+            const double pitchHaloRadius = 26.0 + normPitch * 68.0;
             m_pitchFieldHalo.Width(pitchHaloRadius * 2.0);
             m_pitchFieldHalo.Height(pitchHaloRadius * 2.0);
             Canvas::SetLeft(m_pitchFieldHalo, (canvasW - 22.0) - pitchHaloRadius);
             Canvas::SetTop(m_pitchFieldHalo, (canvasH * 0.5) - pitchHaloRadius);
-            m_pitchFieldHalo.Opacity(control.pitchHandActive ? (0.35 + 0.65 * control.normalizedPitch) : 0.12);
+            m_pitchFieldHalo.Opacity(control.pitchHandActive ? (0.35 + 0.65 * normPitch) : 0.12);
 
-            const double volHaloRadius = 24.0 + control.normalizedVolume * 58.0;
+            const double volHaloRadius = 24.0 + normVolume * 58.0;
             m_volumeFieldHalo.Width(volHaloRadius * 2.0);
             m_volumeFieldHalo.Height(volHaloRadius * 1.1);
             Canvas::SetLeft(m_volumeFieldHalo, 54.0 - volHaloRadius);
             Canvas::SetTop(m_volumeFieldHalo, (canvasH - 67.0) - volHaloRadius * 0.55);
-            m_volumeFieldHalo.Opacity(control.volumeHandActive ? (0.30 + 0.70 * control.normalizedVolume) : 0.12);
+            m_volumeFieldHalo.Opacity(control.volumeHandActive ? (0.30 + 0.70 * normVolume) : 0.12);
         }
 
         // Update Telemetry Header (Note, Hz, Cents, Volume Meter, Backend Badge)
         const SynthTelemetry telemetry = m_synth->GetTelemetry();
-        const NoteInfo note = DescribeFrequency(telemetry.currentFrequencyHz);
+        const double safeFreqHz = (std::isfinite(telemetry.currentFrequencyHz) && telemetry.currentFrequencyHz > 0.0)
+            ? telemetry.currentFrequencyHz
+            : 440.0;
+        const NoteInfo note = DescribeFrequency(safeFreqHz);
 
         NoteNameText().Text(Utf8ToHString(note.name));
 
         wchar_t freqBuf[64]{};
-        swprintf_s(freqBuf, L"%.1f Hz", telemetry.currentFrequencyHz);
+        swprintf_s(freqBuf, L"%.1f Hz", safeFreqHz);
         FrequencyText().Text(freqBuf);
 
+        const double safeCents = std::isfinite(note.cents) ? note.cents : 0.0;
         wchar_t centsBuf[64]{};
-        swprintf_s(centsBuf, L"%+.0f ¢", note.cents);
+        swprintf_s(centsBuf, L"%+.0f ¢", safeCents);
         CentsText().Text(centsBuf);
 
         // Map cents [-50, +50] -> marker X [0, 120] on the 130px TuningCanvas
-        const double tuningNorm = Clamp((note.cents + 50.0) / 100.0, 0.0, 1.0);
+        const double tuningNorm = Clamp((safeCents + 50.0) / 100.0, 0.0, 1.0);
         Canvas::SetLeft(TuningMarker(), tuningNorm * 120.0);
-        const bool inTune = std::abs(note.cents) < 8.0;
+        const bool inTune = std::abs(safeCents) < 8.0;
         if (inTune != m_tuningMarkerInTune)
         {
             m_tuningMarkerInTune = inTune;
             TuningMarker().Fill(inTune ? m_inTuneBrush : m_outOfTuneBrush);
         }
 
-        const int volPct = static_cast<int>(std::lround(Clamp(telemetry.currentGain, 0.0, 1.0) * 100.0));
+        const double safeGain = Clamp(telemetry.currentGain, 0.0, 1.0);
+        const int volPct = static_cast<int>(std::lround(safeGain * 100.0));
         wchar_t volBuf[32]{};
         swprintf_s(volBuf, L"%d%%", volPct);
         VolumePercentText().Text(volBuf);
-        VolumeMeterFill().Width(Clamp(telemetry.currentGain, 0.0, 1.0) * 110.0);
+        VolumeMeterFill().Width(safeGain * 110.0);
 
         BackendBadgeText().Text(BackendDisplayName(tracking.activeBackend));
 

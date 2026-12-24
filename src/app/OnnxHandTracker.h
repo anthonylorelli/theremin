@@ -74,6 +74,7 @@ private:
         int strideBytes);
 
     mutable std::mutex m_mutex;
+    std::mutex m_loadMutex;
     Ort::Env m_env;
     Ort::MemoryInfo m_cpuMemInfo;
     std::unique_ptr<Ort::Session> m_palmSession;

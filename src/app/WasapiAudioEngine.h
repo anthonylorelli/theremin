@@ -39,7 +39,11 @@ private:
     };
 
     void RenderThreadProc();
-    SessionOutcome RunAudioSession(bool notifyInit, std::wstring& outError);
+    SessionOutcome RunAudioSession(
+        bool notifyInit,
+        void* enumeratorPtr,
+        void* deviceChangedEvent,
+        std::wstring& outError);
     void SetLastError(std::wstring err);
 
     std::shared_ptr<theremin::core::ThereminSynth> m_synth;

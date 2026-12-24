@@ -153,6 +153,7 @@ float ThereminSynth::GenerateOscillatorSample(
     WaveformType waveform,
     double phase,
     double detunedPhase,
+    double subPhase,
     double phaseInc,
     double gain) noexcept {
     const double angle = phase * kTwoPi;
@@ -190,9 +191,10 @@ float ThereminSynth::GenerateOscillatorSample(
 
         case WaveformType::EtherealPad: {
             const double dAngle = detunedPhase * kTwoPi;
+            const double subAngle = subPhase * kTwoPi;
             const double v1 = std::sin(angle) + 0.22 * std::sin(2.0 * angle);
             const double v2 = std::sin(dAngle) + 0.18 * std::sin(3.0 * dAngle);
-            const double sub = 0.28 * std::sin(0.5 * angle);
+            const double sub = 0.28 * std::sin(subAngle);
             return static_cast<float>((v1 + v2 + sub) * 0.42);
         }
 
@@ -253,7 +255,7 @@ void ThereminSynth::RenderStereo(float* interleavedOut, size_t frameCount) noexc
         const double phaseInc = instFreq / sr;
 
         const float oscSample = GenerateOscillatorSample(
-            waveform, m_phase, m_detunedPhase, phaseInc, m_smoothedGain);
+            waveform, m_phase, m_detunedPhase, m_subPhase, phaseInc, m_smoothedGain);
 
         m_phase += phaseInc;
         if (m_phase >= 1.0) {
@@ -263,6 +265,11 @@ void ThereminSynth::RenderStereo(float* interleavedOut, size_t frameCount) noexc
         m_detunedPhase += phaseInc * 1.002892;
         if (m_detunedPhase >= 1.0) {
             m_detunedPhase -= 1.0;
+        }
+        // True sub-octave phase accumulator (-1 octave) for EtherealPad
+        m_subPhase += phaseInc * 0.5;
+        if (m_subPhase >= 1.0) {
+            m_subPhase -= 1.0;
         }
 
         const float dry = oscSample * static_cast<float>(m_smoothedGain) * 0.65f;
