@@ -690,21 +690,21 @@ namespace winrt::Theremin::implementation
                 ? L"SINGLE HAND • X = PITCH"
                 : L"RIGHT HAND • PITCH ANTENNA (LEFT / RIGHT)"));
 
+        // Clear stale overlays and silence audio across any tracking-mode transition
+        m_pointerActive = false;
+        {
+            std::lock_guard<std::mutex> frameLock(m_frameMutex);
+            m_latestTracking = {};
+            m_latestTracking.activeBackend = mouseMode ? TrackingBackend::MouseVirtual : TrackingBackend::None;
+            m_latestTracking.statusText = mouseMode ? "Mouse / Touch Practice" : "";
+            m_latestControl.normalizedVolume = 0.0;
+            m_latestControl.pitchHandActive = false;
+            m_latestControl.volumeHandActive = false;
+        }
+        m_synth->SetHandControl(0.5, 0.0);
+
         if (mouseMode)
         {
-            // Clear stale webcam hand overlays and silence audio until pointer press
-            m_pointerActive = false;
-            {
-                std::lock_guard<std::mutex> frameLock(m_frameMutex);
-                m_latestTracking = {};
-                m_latestTracking.activeBackend = TrackingBackend::MouseVirtual;
-                m_latestTracking.statusText = "Mouse / Touch Practice";
-                m_latestControl.normalizedVolume = 0.0;
-                m_latestControl.pitchHandActive = false;
-                m_latestControl.volumeHandActive = false;
-            }
-            m_synth->SetHandControl(0.5, 0.0);
-
             StageStatusText().Text(
                 L"Mouse Practice active — hold left mouse button & move across the playfield to play");
             if (!m_camera->IsRunning())
@@ -713,11 +713,6 @@ namespace winrt::Theremin::implementation
                 PracticeHintSubtext().Text(
                     L"Click and drag anywhere on the stage: Left ↔ Right = Pitch, Bottom ↕ Top = Volume");
             }
-        }
-        else
-        {
-            m_pointerActive = false;
-            m_synth->SetHandControl(0.5, 0.0);
         }
 
         LayoutStaticStageGuides();

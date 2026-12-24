@@ -296,7 +296,8 @@ TrackingFrameResult OnnxHandTracker::RunOnnxPipeline(
                 regressors = outVal.GetTensorData<float>();
             } else if (scores == nullptr &&
                        total == m_palmAnchors.size() &&
-                       (shape.empty() || shape.back() == 1)) {
+                       (shape.empty() || shape.back() == 1 ||
+                        shape.back() == static_cast<int64_t>(m_palmAnchors.size()))) {
                 scores = outVal.GetTensorData<float>();
             }
         }

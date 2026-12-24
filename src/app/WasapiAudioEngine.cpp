@@ -191,8 +191,8 @@ bool WasapiAudioEngine::Start(std::wstring& outError) {
     if (!initOk) {
         // Keep the background render thread alive so plugging in a playback device later
         // automatically restores audio without requiring an app restart.
+        // m_lastError was already set atomically inside signalInit before m_initDoneEvent fired.
         outError = initErr.empty() ? L"Audio engine initialization failed." : initErr;
-        SetLastError(outError);
         return false;
     }
 
@@ -231,6 +231,9 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(
             std::lock_guard<std::mutex> lock(m_errorMutex);
             m_initSucceeded = ok;
             m_initError = std::move(msg);
+            if (!ok) {
+                m_lastError = m_initError.empty() ? L"Audio engine initialization failed." : m_initError;
+            }
         }
         if (m_initDoneEvent != nullptr) {
             ::SetEvent(static_cast<HANDLE>(m_initDoneEvent));
@@ -403,12 +406,18 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(
     m_running.store(true, std::memory_order_release);
     signalInit(true, L"");
 
-    HANDLE waitHandles[3] = {
-        static_cast<HANDLE>(m_stopEvent),
-        bufferReadyEvent,
-        static_cast<HANDLE>(deviceChangedEvent)
-    };
-    const DWORD waitCount = (deviceChangedEvent != nullptr) ? 3u : 2u;
+    HANDLE waitHandles[3]{};
+    DWORD waitCount = 0;
+    DWORD deviceChangedResult = WAIT_FAILED;
+    DWORD bufferReadyResult = WAIT_FAILED;
+    waitHandles[waitCount++] = static_cast<HANDLE>(m_stopEvent);
+    if (deviceChangedEvent != nullptr) {
+        deviceChangedResult = WAIT_OBJECT_0 + waitCount;
+        waitHandles[waitCount++] = static_cast<HANDLE>(deviceChangedEvent);
+    }
+    bufferReadyResult = WAIT_OBJECT_0 + waitCount;
+    waitHandles[waitCount++] = bufferReadyEvent;
+
     SessionOutcome outcome = SessionOutcome::Stopped;
 
     while (!m_stopRequested.load(std::memory_order_acquire)) {
@@ -417,11 +426,11 @@ WasapiAudioEngine::SessionOutcome WasapiAudioEngine::RunAudioSession(
             outcome = SessionOutcome::Stopped;
             break;
         }
-        if (waitCount == 3u && waitRes == WAIT_OBJECT_0 + 2) {
+        if (deviceChangedEvent != nullptr && waitRes == deviceChangedResult) {
             outcome = SessionOutcome::DeviceInvalidated;
             break;
         }
-        if (waitRes != WAIT_OBJECT_0 + 1) {
+        if (waitRes != bufferReadyResult) {
             continue;
         }
 
