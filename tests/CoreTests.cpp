@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -242,8 +243,8 @@ void TestMediaPipeGeometryAndAnchors() {
         const float ry = -crop.sinA * dx + crop.cosA * dy + crop.pivotY;
         const float invScale = static_cast<float>(crop.inputSize) / crop.sideLen;
         return {
-            (rx - crop.rotCenterX) * invScale + crop.inputSize * 0.5f,
-            (ry - crop.rotCenterY) * invScale + crop.inputSize * 0.5f
+            (rx - crop.rotCenterX) * invScale + static_cast<float>(crop.inputSize) * 0.5f,
+            (ry - crop.rotCenterY) * invScale + static_cast<float>(crop.inputSize) * 0.5f
         };
     };
     const Point2f uvWrist = forwardToCrop(palm.keypoints[0]);
@@ -311,6 +312,25 @@ void TestFallbackCvHandTracker() {
     Expect(ctrl.normalizedVolume > 0.65, "raised left hand gives high volume");
     Expect(ctrl.normalizedPitch > 0.60, "right hand near pitch antenna gives high pitch");
 
+    // M9: Uncalibrated CV tracks low-pitch right hand at x=0.54 (no center blind spot)
+    std::vector<uint8_t> lowPitchFrame = bg;
+    drawSkinDisk(lowPitchFrame, static_cast<int>(0.55 * W), static_cast<int>(0.68 * H), 22);
+    const auto lowPitchRes = tracker.ProcessFrame(lowPitchFrame.data(), W, H, W * 4);
+    Expect(lowPitchRes.pitchHand.detected, "low-pitch right hand near center divider is detected");
+    ExpectNear(lowPitchRes.pitchHand.controlPoint.x, 0.55, 0.05, "low-pitch hand X accurate");
+    HandThereminMapper lowPitchMapper;
+    const auto lowPitchCtrl = lowPitchMapper.Update(lowPitchRes, 1.0 / 30.0);
+    Expect(lowPitchCtrl.normalizedPitch < 0.25, "low-pitch hand maps to bottom portion of pitch range");
+
+    // M9: Stationary skin patch in upper-center face oval is suppressed when uncalibrated
+    FallbackCvHandTracker faceTracker;
+    std::vector<uint8_t> faceFrame = bg;
+    drawSkinDisk(faceFrame, static_cast<int>(0.50 * W), static_cast<int>(0.26 * H), 24);
+    (void)faceTracker.ProcessFrame(faceFrame.data(), W, H, W * 4);
+    const auto faceRes = faceTracker.ProcessFrame(faceFrame.data(), W, H, W * 4);
+    Expect(!faceRes.volumeHand.detected && !faceRes.pitchHand.detected,
+           "stationary upper-center face does not trigger false hand detection");
+
     // Test background calibration with a non-skin-colored gloved hand!
     tracker.RequestBackgroundCalibration();
     (void)tracker.ProcessFrame(bg.data(), W, H, W * 4);
@@ -330,6 +350,196 @@ void TestFallbackCvHandTracker() {
     ExpectNear(calRes.pitchHand.controlPoint.x, 255.0 / W, 0.06, "gloved hand X accurate");
 }
 
+void TestAuditRegressionsDspAndFilters() {
+    // M1: Stale OneEuroFilter must reset after prolonged absence so hand re-entry at mute zone does not spike
+    {
+        HandThereminMapper mapper;
+        TrackingFrameResult f{};
+        f.volumeHand.detected = true;
+        f.volumeHand.controlPoint = {0.25f, 0.10f}; // high volume
+        ThereminControlOutput st{};
+        for (int i = 0; i < 30; ++i) {
+            st = mapper.Update(f, 1.0 / 30.0);
+        }
+        Expect(st.normalizedVolume > 0.95, "volume reaches high level before hand leaves");
+
+        // Hand leaves for 1.5 seconds -> fades cleanly to 0
+        f.volumeHand.detected = false;
+        for (int i = 0; i < 45; ++i) {
+            st = mapper.Update(f, 1.0 / 30.0);
+        }
+        ExpectNear(st.normalizedVolume, 0.0, 1e-6, "volume decays to silence after hand leaves");
+
+        // Hand re-enters right at the bottom mute zone (y = 0.88 -> rawVol = 0.0)
+        f.volumeHand.detected = true;
+        f.volumeHand.controlPoint = {0.25f, 0.88f};
+        st = mapper.Update(f, 1.0 / 30.0);
+        Expect(st.normalizedVolume < 0.01, "re-entering in mute zone must not spike volume");
+    }
+
+    // M1 + Single-Hand Mode: brief dropout holds active flag, prolonged absence resets filter with no spike
+    {
+        HandThereminMapper mapper;
+        mapper.SetSingleHandMode(true);
+        TrackingFrameResult f{};
+        f.pitchHand.detected = true;
+        f.pitchHand.controlPoint = {0.80f, 0.12f};
+        for (int i = 0; i < 20; ++i) {
+            (void)mapper.Update(f, 1.0 / 30.0);
+        }
+
+        // Single missed frame (33 ms < 180 ms dropout hold) stays active
+        f.pitchHand.detected = false;
+        const auto briefMiss = mapper.Update(f, 1.0 / 30.0);
+        Expect(briefMiss.pitchHandActive && briefMiss.volumeHandActive,
+               "single-hand mode holds active flags across 1-frame dropout");
+
+        // Prolonged absence fades to silence and resets filter
+        ThereminControlOutput st{};
+        for (int i = 0; i < 45; ++i) {
+            st = mapper.Update(f, 1.0 / 30.0);
+        }
+        Expect(!st.pitchHandActive && !st.volumeHandActive, "single-hand active flags clear after hold");
+        ExpectNear(st.normalizedVolume, 0.0, 1e-6, "single-hand volume fades to 0");
+
+        f.pitchHand.detected = true;
+        f.pitchHand.controlPoint = {0.50f, 0.88f};
+        st = mapper.Update(f, 1.0 / 30.0);
+        Expect(st.normalizedVolume < 0.01, "single-hand re-entry in mute zone must not spike volume");
+    }
+
+    // M2: EtherealPad sub-octave oscillator must have ~0 DC offset and genuine 220 Hz sub-octave energy
+    {
+        constexpr uint32_t kSr = 48000;
+        ThereminSynth synth(kSr);
+        synth.SetWaveform(WaveformType::EtherealPad);
+        synth.SetVibrato(0.0, 5.5);
+        synth.SetReverbMix(0.0);
+        synth.SetMasterVolume(1.0);
+        synth.SetTargetFrequencyAndGain(440.0, 1.0);
+
+        std::vector<float> buf(static_cast<size_t>(kSr) * 2, 0.0f);
+        synth.RenderStereo(buf.data(), kSr);
+
+        // Measure DC mean and 220 Hz DFT magnitude over the settled second half (0.5 s = 24000 samples)
+        constexpr size_t kStart = kSr / 2;
+        constexpr size_t kN = kSr - kStart;
+        double sum = 0.0;
+        double cos220 = 0.0;
+        double sin220 = 0.0;
+        for (size_t i = 0; i < kN; ++i) {
+            const double s = static_cast<double>(buf[(kStart + i) * 2]);
+            sum += s;
+            const double angle = kTwoPi * 220.0 * static_cast<double>(i) / static_cast<double>(kSr);
+            cos220 += s * std::cos(angle);
+            sin220 += s * std::sin(angle);
+        }
+        const double dc = sum / static_cast<double>(kN);
+        const double mag220 = 2.0 * std::hypot(cos220, sin220) / static_cast<double>(kN);
+        Expect(std::abs(dc) < 0.003, "EtherealPad has zero DC offset");
+        Expect(mag220 > 0.05, "EtherealPad produces true 220 Hz sub-octave harmonic");
+    }
+
+    // M3: Stereo reverb must maintain distinct L/R channels up to 96 kHz and 192 kHz
+    for (uint32_t sr : {48000u, 96000u, 192000u}) {
+        ThereminSynth synth(sr);
+        synth.SetWaveform(WaveformType::ClassicTheremin);
+        synth.SetVibrato(0.0, 5.5);
+        synth.SetReverbMix(0.85);
+        synth.SetMasterVolume(1.0);
+        synth.SetTargetFrequencyAndGain(440.0, 0.8);
+
+        const size_t frames = static_cast<size_t>(sr / 2);
+        std::vector<float> buf(frames * 2, 0.0f);
+        synth.RenderStereo(buf.data(), frames);
+
+        double maxLrDiff = 0.0;
+        for (size_t i = 0; i < frames; ++i) {
+            const float l = buf[2 * i];
+            const float r = buf[2 * i + 1];
+            Expect(std::isfinite(l) && std::isfinite(r), "high sample rate reverb output is finite");
+            maxLrDiff = (std::max)(maxLrDiff, static_cast<double>(std::abs(l - r)));
+        }
+        Expect(maxLrDiff > 0.1, "reverb preserves stereo L/R decorrelation at high sample rates");
+    }
+}
+
+void TestAuditRegressionsNanAndBounds() {
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+
+    // M4: Clamp/ClampF and math functions reject NaN and Inf safely
+    ExpectNear(Clamp(dNan, 0.0, 1.0), 0.0, 1e-9, "Clamp(NaN) returns lo");
+    ExpectNear(Clamp(dInf, 0.0, 1.0), 1.0, 1e-9, "Clamp(+Inf) returns hi");
+    ExpectNear(Clamp(-dInf, 0.0, 1.0), 0.0, 1e-9, "Clamp(-Inf) returns lo");
+    ExpectNear(ClampF(fNan, 0.2f, 0.8f), 0.2, 1e-6, "ClampF(NaN) returns lo");
+
+    Expect(std::isfinite(NormalizedPitchToFrequency(dNan, dNan, dNan)), "NormalizedPitchToFrequency finite on NaN");
+    Expect(std::isfinite(ApplyPitchAssist(dNan, ScaleType::Major, 0, dNan)), "ApplyPitchAssist finite on NaN");
+
+    OneEuroFilter filter;
+    ExpectNear(filter.Filter(0.5, 1.0 / 30.0), 0.5, 1e-6, "filter initializes normally");
+    ExpectNear(filter.Filter(dNan, 1.0 / 30.0), 0.5, 1e-6, "filter ignores NaN sample without poisoning state");
+    Expect(std::isfinite(filter.Filter(0.6, dNan)), "filter handles NaN dt safely");
+
+    // M4: Synth fed NaN control inputs still outputs 100% finite audio
+    ThereminSynth synth(48000);
+    synth.SetFrequencyRange(dNan, dNan);
+    synth.SetHandControl(dNan, dNan);
+    synth.SetVibrato(dNan, dNan);
+    synth.SetReverbMix(dNan);
+    synth.SetMasterVolume(dNan);
+    std::vector<float> buf(512 * 2, 0.0f);
+    synth.RenderStereo(buf.data(), 512);
+    for (float s : buf) {
+        Expect(std::isfinite(s), "synth output remains finite after NaN inputs");
+    }
+
+    // M4: MediaPipe decoders reject NaN scores, regressors, and landmarks
+    const auto anchors = GenerateMediaPipePalmAnchors();
+    LetterboxMeta meta{};
+    meta.srcWidth = 640;
+    meta.srcHeight = 480;
+    meta.dstWidth = 192;
+    meta.dstHeight = 192;
+    meta.scale = 640.0f;
+    std::vector<float> reg(2016 * 18, 0.0f);
+    std::vector<float> scores(2016, -10.0f);
+    scores[10] = fNan;
+    scores[20] = 5.0f;
+    reg[20 * 18 + 0] = fNan;
+    const auto nanPalms = DecodeMediaPipePalms(reg.data(), scores.data(), anchors, meta, 0.5f, 0.3f, 2);
+    Expect(nanPalms.empty(), "DecodeMediaPipePalms skips NaN scores and NaN regressors");
+
+    HandCropTransform crop{};
+    crop.inputSize = 224;
+    crop.sideLen = 100.0f;
+    std::array<float, 63> lm{};
+    lm[9] = fNan;
+    const auto badHand = DecodeMediaPipeHandLandmarks(lm.data(), 0.95f, 0.5f, crop, 640, 480);
+    Expect(!badHand.detected, "DecodeMediaPipeHandLandmarks rejects non-finite landmarks");
+
+    // M10: Negative/invalid targetSize or undersized stride must clear outTensor without allocating or throwing
+    std::vector<uint8_t> img(16 * 16 * 4, 128);
+    std::vector<float> tensor(12, 1.0f);
+    (void)PreprocessBgraToPalmTensor(img.data(), 16, 16, 16 * 4, -4, TensorLayout::NHWC, tensor);
+    Expect(tensor.empty(), "PreprocessBgraToPalmTensor clears tensor on negative targetSize (-4)");
+    (void)PreprocessBgraToPalmTensor(img.data(), 16, 16, 16 * 4, -100000, TensorLayout::NHWC, tensor);
+    Expect(tensor.empty(), "PreprocessBgraToPalmTensor clears tensor on large negative targetSize");
+    (void)PreprocessBgraToPalmTensor(img.data(), 16, 16, 8, 192, TensorLayout::NHWC, tensor);
+    Expect(tensor.empty(), "PreprocessBgraToPalmTensor rejects undersized stride");
+
+    tensor.assign(12, 1.0f);
+    HandCropTransform badCrop{};
+    badCrop.inputSize = -100000;
+    WarpHandCropToTensor(img.data(), 16, 16, 16 * 4, badCrop, TensorLayout::NHWC, tensor);
+    Expect(tensor.empty(), "WarpHandCropToTensor clears tensor on negative inputSize");
+    badCrop.inputSize = 224;
+    WarpHandCropToTensor(img.data(), 16, 16, 8, badCrop, TensorLayout::NHWC, tensor);
+    Expect(tensor.empty(), "WarpHandCropToTensor rejects undersized stride");
+}
+
 } // namespace
 
 int main() {
@@ -341,6 +551,8 @@ int main() {
         RunTest("Real-Time DSP Synthesizer", TestSynthesizerAudio);
         RunTest("MediaPipe SSD Anchors, NMS & Rotated Crop Math", TestMediaPipeGeometryAndAnchors);
         RunTest("Fallback CV Hand Tracker & Mapper", TestFallbackCvHandTracker);
+        RunTest("Audit Regressions: DSP, Reverb & Filter Re-Entry", TestAuditRegressionsDspAndFilters);
+        RunTest("Audit Regressions: NaN Resilience & Bounds Guards", TestAuditRegressionsNanAndBounds);
         std::cout << "\nAll " << g_testsPassed << " tests passed!\n";
         return 0;
     } catch (const std::exception& ex) {

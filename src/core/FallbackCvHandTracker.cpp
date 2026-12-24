@@ -199,7 +199,7 @@ TrackingFrameResult FallbackCvHandTracker::ProcessFrame(
     TrackingFrameResult out;
     out.activeBackend = TrackingBackend::BuiltInCV;
 
-    if (mirroredBgra == nullptr || width <= 0 || height <= 0) {
+    if (mirroredBgra == nullptr || width <= 0 || height <= 0 || strideBytes < width * 4) {
         out.statusText = "Built-in CV: waiting for camera frame";
         return out;
     }
@@ -238,19 +238,29 @@ TrackingFrameResult FallbackCvHandTracker::ProcessFrame(
             m_weightMap[i] = fg * (0.65f + 0.55f * skin + 0.25f * motion);
         } else {
             // Without calibration, rely primarily on YCbCr skin likelihood boosted by motion
-            m_weightMap[i] = (skin > 0.15f) ? (skin * (0.85f + 0.45f * motion)) : 0.0f;
+            float weight = (skin > 0.15f) ? (skin * (0.85f + 0.45f * motion)) : 0.0f;
+            if (weight > 0.0f) {
+                // Attenuate stationary skin in the upper-center face oval while keeping the
+                // full playing field (including x in [0.42, 0.58] and moving hands) responsive.
+                const float nx = static_cast<float>(i % static_cast<size_t>(kWorkW)) / static_cast<float>(kWorkW);
+                const float ny = static_cast<float>(i / static_cast<size_t>(kWorkW)) / static_cast<float>(kWorkH);
+                const float dx = (nx - 0.50f) / 0.10f;
+                const float dy = (ny - 0.26f) / 0.16f;
+                if (dx * dx + dy * dy < 1.0f) {
+                    weight *= (0.12f + 0.88f * motion);
+                }
+            }
+            m_weightMap[i] = weight;
         }
     }
 
     m_prevRgb = m_currRgb;
     m_hasPrevFrame = true;
 
-    // Exclude central torso/face corridor [0.42, 0.58] in uncalibrated mode to avoid face false positives
-    const float leftMaxX = m_hasBackground ? 0.47f : 0.42f;
-    const float rightMinX = m_hasBackground ? 0.53f : 0.58f;
-
-    auto leftZone = DetectInZone(0.02f, leftMaxX, 0.08f, 0.94f, HandRole::VolumeLeft);
-    auto rightZone = DetectInZone(rightMinX, 0.98f, 0.08f, 0.94f, HandRole::PitchRight);
+    // Scan the full Left (Volume) and Right (Pitch) halves cleanly meeting at x = 0.50
+    // so the entire pitch range [0.50, 0.93] and Single-Hand center sweeps stay active.
+    auto leftZone = DetectInZone(0.02f, 0.499f, 0.08f, 0.94f, HandRole::VolumeLeft);
+    auto rightZone = DetectInZone(0.50f, 0.98f, 0.08f, 0.94f, HandRole::PitchRight);
 
     out.volumeHand = leftZone.detection;
     out.pitchHand = rightZone.detection;

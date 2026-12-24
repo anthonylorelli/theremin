@@ -142,6 +142,8 @@ namespace winrt::Theremin::implementation
         bool m_uiInitialized = false;
         bool m_populatingCameras = false;
         bool m_loadingModels = false;
+        bool m_initialCameraAutoStartPending = true;
+        bool m_cameraTransitionInProgress = false;
         uint64_t m_cameraUiOpId = 0;
         std::atomic<bool> m_closing{ false };
 

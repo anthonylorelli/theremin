@@ -137,6 +137,11 @@ public:
             } else {
                 m_pitchLostSec += dt;
                 m_volumeLostSec += dt;
+                out.pitchHandActive = (m_pitchLostSec < kDropoutHoldSeconds);
+                out.volumeHandActive = (m_volumeLostSec < kDropoutHoldSeconds);
+                if (m_pitchLostSec > kDropoutHoldSeconds) {
+                    m_pitchFilter.Reset();
+                }
                 DecayVolumeOnLoss(dt);
             }
             out.normalizedPitch = m_lastPitch;
@@ -158,6 +163,9 @@ public:
         } else {
             m_pitchLostSec += dt;
             out.pitchHandActive = (m_pitchLostSec < kDropoutHoldSeconds);
+            if (m_pitchLostSec > kDropoutHoldSeconds) {
+                m_pitchFilter.Reset();
+            }
         }
 
         // Left hand controls volume (higher hand above volume loop -> louder; lowered or absent -> quiet)
@@ -197,6 +205,8 @@ private:
 
     void DecayVolumeOnLoss(double dt) noexcept {
         if (m_volumeLostSec > kDropoutHoldSeconds) {
+            // Reset filter state so hand re-entry in the mute zone never spikes back toward prior loudness
+            m_volumeFilter.Reset();
             // Smoothly fade out to zero over ~220 ms so brief dropouts never click
             const double decay = std::exp(-dt / 0.08);
             m_lastVolume *= decay;

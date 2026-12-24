@@ -129,16 +129,39 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
     MediaFrameReader reader{ nullptr };
     winrt::event_token token{};
 
-    auto cleanupLocal = [&]() {
+    auto detachInstalled = [&]() -> bool {
+        std::lock_guard<std::mutex> lock(self->m_stateMutex);
+        bool detached = false;
+        if (self->m_frameReader == reader) {
+            self->m_frameReader = nullptr;
+            self->m_frameArrivedToken = {};
+            detached = true;
+        }
+        if (self->m_mediaCapture == capture) {
+            self->m_mediaCapture = nullptr;
+            detached = true;
+        }
+        if (detached) {
+            self->m_running.store(false, std::memory_order_release);
+        }
+        return detached;
+    };
+
+    auto cleanupLocal = [&](bool drainInFlight = false) {
         if (reader != nullptr) {
-            try {
-                if (token.value != 0) {
+            if (token.value != 0) {
+                try {
                     reader.FrameArrived(token);
-                    token = {};
-                }
+                } catch (...) {}
+                token = {};
+            }
+            try {
                 reader.Close();
             } catch (...) {}
             reader = nullptr;
+        }
+        if (drainInFlight) {
+            self->DrainInFlightFrame();
         }
         if (capture != nullptr) {
             try {
@@ -239,23 +262,53 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
                 }
             });
 
+        bool supersededBeforeInstall = false;
         {
             std::lock_guard<std::mutex> lock(self->m_stateMutex);
             if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
-                cleanupLocal();
-                co_return false;
+                supersededBeforeInstall = true;
+            } else {
+                self->m_callback = std::move(callback);
+                self->m_mediaCapture = capture;
+                self->m_frameReader = reader;
+                self->m_frameArrivedToken = token;
+                self->m_running.store(true, std::memory_order_release);
             }
-            self->m_callback = std::move(callback);
-            self->m_mediaCapture = capture;
-            self->m_frameReader = reader;
-            self->m_frameArrivedToken = token;
         }
-        self->m_running.store(true, std::memory_order_release);
+        if (supersededBeforeInstall) {
+            cleanupLocal();
+            co_return false;
+        }
 
         const auto status = co_await reader.StartAsync();
         if (self->m_operationEpoch.load(std::memory_order_acquire) != myEpoch) {
-            self->m_running.store(false, std::memory_order_release);
-            co_await self->StopCurrentReaderAsync();
+            // Only detach member state if this epoch's objects are still installed;
+            // never stop or clear m_running for a newer active camera epoch.
+            const bool stillInstalled = detachInstalled();
+            if (reader != nullptr) {
+                if (token.value != 0) {
+                    try {
+                        reader.FrameArrived(token);
+                    } catch (...) {}
+                    token = {};
+                }
+                try {
+                    co_await reader.StopAsync();
+                } catch (...) {}
+                try {
+                    reader.Close();
+                } catch (...) {}
+                reader = nullptr;
+            }
+            if (stillInstalled) {
+                self->DrainInFlightFrame();
+            }
+            if (capture != nullptr) {
+                try {
+                    capture.Close();
+                } catch (...) {}
+                capture = nullptr;
+            }
             co_return false;
         }
 
@@ -266,11 +319,13 @@ IAsyncOperation<bool> CameraCaptureService::StartAsync(winrt::hstring deviceId, 
             co_return true;
         }
     } catch (winrt::hresult_error const& ex) {
-        cleanupLocal();
+        const bool detached = detachInstalled();
+        cleanupLocal(detached);
         failed = true;
         failureMsg = L"Webcam initialization failed: " + ex.message();
     } catch (...) {
-        cleanupLocal();
+        const bool detached = detachInstalled();
+        cleanupLocal(detached);
         failed = true;
         failureMsg = L"Unexpected error while opening webcam.";
     }

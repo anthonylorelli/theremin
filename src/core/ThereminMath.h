@@ -40,10 +40,16 @@ struct NoteInfo {
 };
 
 inline double Clamp(double value, double lo, double hi) noexcept {
+    if (std::isnan(value)) {
+        return lo;
+    }
     return (value < lo) ? lo : ((value > hi) ? hi : value);
 }
 
 inline float ClampF(float value, float lo, float hi) noexcept {
+    if (std::isnan(value)) {
+        return lo;
+    }
     return (value < lo) ? lo : ((value > hi) ? hi : value);
 }
 
@@ -51,15 +57,15 @@ inline float ClampF(float value, float lo, float hi) noexcept {
 /// Exponential mapping matches human pitch perception (equal distance = equal musical interval).
 inline double NormalizedPitchToFrequency(double normalizedPitch, double minFreqHz, double maxFreqHz) noexcept {
     const double t = Clamp(normalizedPitch, 0.0, 1.0);
-    const double safeMin = (minFreqHz > 20.0) ? minFreqHz : 20.0;
-    const double safeMax = (maxFreqHz > safeMin + 1.0) ? maxFreqHz : (safeMin + 1.0);
+    const double safeMin = (std::isfinite(minFreqHz) && minFreqHz > 20.0) ? minFreqHz : 20.0;
+    const double safeMax = (std::isfinite(maxFreqHz) && maxFreqHz > safeMin + 1.0) ? maxFreqHz : (safeMin + 1.0);
     return safeMin * std::pow(safeMax / safeMin, t);
 }
 
 /// Inverse of NormalizedPitchToFrequency: maps frequency back to [0, 1].
 inline double FrequencyToNormalizedPitch(double freqHz, double minFreqHz, double maxFreqHz) noexcept {
-    const double safeMin = (minFreqHz > 20.0) ? minFreqHz : 20.0;
-    const double safeMax = (maxFreqHz > safeMin + 1.0) ? maxFreqHz : (safeMin + 1.0);
+    const double safeMin = (std::isfinite(minFreqHz) && minFreqHz > 20.0) ? minFreqHz : 20.0;
+    const double safeMax = (std::isfinite(maxFreqHz) && maxFreqHz > safeMin + 1.0) ? maxFreqHz : (safeMin + 1.0);
     const double safeFreq = Clamp(freqHz, safeMin, safeMax);
     return std::log(safeFreq / safeMin) / std::log(safeMax / safeMin);
 }
@@ -78,12 +84,13 @@ inline double NormalizedVolumeToGain(double normalizedVolume) noexcept {
 }
 
 inline double FrequencyToMidi(double freqHz) noexcept {
-    const double safeFreq = (freqHz > 1.0) ? freqHz : 1.0;
+    const double safeFreq = (std::isfinite(freqHz) && freqHz > 1.0) ? freqHz : 1.0;
     return 69.0 + 12.0 * std::log2(safeFreq / 440.0);
 }
 
 inline double MidiToFrequency(double midiNote) noexcept {
-    return 440.0 * std::pow(2.0, (midiNote - 69.0) / 12.0);
+    const double safeMidi = std::isfinite(midiNote) ? midiNote : 69.0;
+    return 440.0 * std::pow(2.0, (safeMidi - 69.0) / 12.0);
 }
 
 /// Returns a 12-bit mask of active pitch classes (bit 0 = root, ..., bit 11 = major 7th) for a scale.
@@ -141,11 +148,12 @@ inline double NearestScaleMidiNote(double exactMidi, ScaleType scale, int rootNo
 /// `assistStrength` in [0, 1]: 0 = completely free continuous theremin, 1 = snapped to scale degree
 /// while still transitioning smoothly between adjacent notes.
 inline double ApplyPitchAssist(double rawFreqHz, ScaleType scale, int rootNote, double assistStrength) noexcept {
+    const double safeFreq = (std::isfinite(rawFreqHz) && rawFreqHz > 1.0) ? rawFreqHz : 440.0;
     const double strength = Clamp(assistStrength, 0.0, 1.0);
     if (scale == ScaleType::Continuous || strength <= 0.0001) {
-        return rawFreqHz;
+        return safeFreq;
     }
-    const double exactMidi = FrequencyToMidi(rawFreqHz);
+    const double exactMidi = FrequencyToMidi(safeFreq);
     const double snappedMidi = NearestScaleMidiNote(exactMidi, scale, rootNote);
     const double blendedMidi = exactMidi + (snappedMidi - exactMidi) * strength;
     return MidiToFrequency(blendedMidi);
@@ -180,20 +188,24 @@ public:
     }
 
     void SetParameters(double minCutoffHz, double beta, double derivCutoffHz = 1.0) noexcept {
-        m_minCutoff = (minCutoffHz > 0.05) ? minCutoffHz : 0.05;
-        m_beta = (beta >= 0.0) ? beta : 0.0;
-        m_derivCutoff = (derivCutoffHz > 0.05) ? derivCutoffHz : 0.05;
+        m_minCutoff = (std::isfinite(minCutoffHz) && minCutoffHz > 0.05) ? minCutoffHz : 0.05;
+        m_beta = (std::isfinite(beta) && beta >= 0.0) ? beta : 0.0;
+        m_derivCutoff = (std::isfinite(derivCutoffHz) && derivCutoffHz > 0.05) ? derivCutoffHz : 0.05;
     }
 
     double Filter(double value, double dtSeconds) noexcept {
-        if (!m_initialized || dtSeconds <= 1e-6) {
+        if (!std::isfinite(value)) {
+            return m_initialized ? m_prevFiltered : 0.0;
+        }
+        const double safeDt = std::isfinite(dtSeconds) ? dtSeconds : 0.0;
+        if (!m_initialized || safeDt <= 1e-6) {
             m_initialized = true;
             m_prevFiltered = value;
             m_prevDeriv = 0.0;
             return value;
         }
 
-        const double clampedDt = Clamp(dtSeconds, 0.001, 0.25);
+        const double clampedDt = Clamp(safeDt, 0.001, 0.25);
         const double rawDeriv = (value - m_prevFiltered) / clampedDt;
         const double alphaD = Alpha(clampedDt, m_derivCutoff);
         const double filteredDeriv = alphaD * rawDeriv + (1.0 - alphaD) * m_prevDeriv;
